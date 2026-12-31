@@ -8,28 +8,34 @@
   <cmdLine></cmdLine>
   <chdir>.</chdir>
   <priority>normal</priority>
-  <downloadUrl>https://adoptium.net/</downloadUrl>
-  <supportUrl>https://mcje-bucket.sfo3.digitaloceanspaces.com/</supportUrl>
+  <downloadUrl>https://mcje-bucket.sfo3.digitaloceanspaces.com/index.html</downloadUrl>
+  <supportUrl>https://mcje-bucket.sfo3.digitaloceanspaces.com/index.html</supportUrl>
   <stayAlive>false</stayAlive>
   <restartOnCrash>false</restartOnCrash>
   <manifest></manifest>
   <icon>resources/icon.ico</icon>
   <jre>
+    <!-- The bundled Java is tried first, the registry only when it is missing (Launch4j 3.50) -->
     <path>jre</path>
-    <bundledJre64Bit>true</bundledJre64Bit>
-    <bundledJreAsFallback>false</bundledJreAsFallback>
+    <requiresJdk>false</requiresJdk>
+    <requires64Bit>true</requires64Bit>
     <minVersion>21</minVersion>
     <maxVersion></maxVersion>
-    <jdkPreference>preferJre</jdkPreference>
-    <runtimeBits>64</runtimeBits>
   </jre>
+  <messages>
+    <startupErr>The MCJE Launcher could not be started. Please download the setup again and install it over the old one. Your packs and worlds stay.</startupErr>
+    <jreNotFoundErr>The Java that belongs to the MCJE Launcher is missing. Please download the setup again and install it over the old one. Your packs and worlds stay.</jreNotFoundErr>
+    <!-- Launch4j adds " 21 (64-bit)" at the end of this one -->
+    <jreVersionErr>The Java that belongs to the MCJE Launcher is missing. Please download the setup again and install it over the old one. Your packs and worlds stay. Missing: Java</jreVersionErr>
+    <launcherErr>Another Java on this PC is damaged.</launcherErr>
+  </messages>
   <versionInfo>
-    <fileVersion>1.0.0.0</fileVersion>
-    <txtFileVersion>1.0.0</txtFileVersion>
+    <fileVersion>1.1.0.0</fileVersion>
+    <txtFileVersion>1.1.0</txtFileVersion>
     <fileDescription>MCJE Minecraft Launcher</fileDescription>
     <copyright>MCJE</copyright>
-    <productVersion>1.0.0.0</productVersion>
-    <txtProductVersion>1.0.0</txtProductVersion>
+    <productVersion>1.1.0.0</productVersion>
+    <txtProductVersion>1.1.0</txtProductVersion>
     <productName>MCJE Launcher</productName>
     <companyName>MCJE</companyName>
     <internalName>MCJELauncher</internalName>

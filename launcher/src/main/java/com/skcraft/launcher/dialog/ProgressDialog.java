@@ -46,10 +46,16 @@ public class ProgressDialog extends JDialog {
     private final JButton detailsButton = new JButton();
     private final JButton logButton = new JButton(SharedLocale.tr("progress.viewLog"));
     private final JButton cancelButton = new JButton(SharedLocale.tr("button.cancel"));
+    private final JButton[] extraButtons;
 
     public ProgressDialog(Window owner, String title, String message) {
+        this(owner, title, message, new JButton[0]);
+    }
+
+    private ProgressDialog(Window owner, String title, String message, JButton[] extraButtons) {
         super(owner, title, ModalityType.DOCUMENT_MODAL);
 
+        this.extraButtons = extraButtons;
         setResizable(true);
         initComponents();
         label.setText(message);
@@ -80,7 +86,7 @@ public class ProgressDialog extends JDialog {
     private void setDetailsSize() {
         detailsButton.setText(SharedLocale.tr("progress.less"));
         logButton.setVisible(true);
-        setSize(400, 350);
+        setSize(Math.max(400, getPreferredSize().width), 350);
     }
 
     private void initComponents() {
@@ -91,6 +97,9 @@ public class ProgressDialog extends JDialog {
 
         buttonsPanel.addElement(detailsButton);
         buttonsPanel.addElement(logButton);
+        for (JButton button : extraButtons) {
+            buttonsPanel.addElement(button);
+        }
         buttonsPanel.addGlue();
         buttonsPanel.addElement(cancelButton);
         buttonsPanel.setBorder(BorderFactory.createEmptyBorder(30, 13, 13, 13));
@@ -139,6 +148,13 @@ public class ProgressDialog extends JDialog {
     }
 
     private boolean confirmCancel() {
+        for (JButton button : extraButtons) {
+            if (button.isVisible()) {
+                // Still waiting for the player, so there is nothing to lose
+                return true;
+            }
+        }
+
         return SwingHelper.confirmDialog(this, SharedLocale.tr("progress.confirmCancel"), SharedLocale.tr("progress.confirmCancelTitle"));
     }
 
@@ -161,7 +177,16 @@ public class ProgressDialog extends JDialog {
     }
 
     public static void showProgress(final Window owner, final ListenableFuture<?> future, ProgressObservable observable, String title, String message) {
-        final ProgressDialog dialog = new ProgressDialog(owner, title, message) {
+        showProgress(owner, future, observable, title, message, new JButton[0]);
+    }
+
+    /**
+     * Show the progress of a task that waits for the player.
+     *
+     * @param extraButtons buttons that help the player, to be hidden once the task goes on by itself
+     */
+    public static void showProgress(final Window owner, final ListenableFuture<?> future, ProgressObservable observable, String title, String message, JButton[] extraButtons) {
+        final ProgressDialog dialog = new ProgressDialog(owner, title, message, extraButtons) {
             @Override
             protected void cancel() {
                 future.cancel(true);

@@ -15,8 +15,23 @@ import java.net.URL;
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class LatestVersionInfo {
 
+    private static final long LARGEST_SIZE = 200 * 1024 * 1024;
+
     private String version;
     private URL url;
     private boolean packed;
+    private long size;
+    private String sha256;
+
+    /**
+     * Check whether everything is there that is needed to tell a good file from a bad one.
+     *
+     * @return true if the update can be installed safely
+     */
+    public boolean isComplete() {
+        return url != null && size > 0 && size <= LARGEST_SIZE
+                && version != null && version.matches("[0-9A-Za-z._-]{1,40}")
+                && sha256 != null && sha256.matches("[0-9A-Fa-f]{64}");
+    }
 
 }

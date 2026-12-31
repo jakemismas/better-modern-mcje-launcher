@@ -23,10 +23,25 @@ dependencies {
     implementation 'net.java.dev.jna:jna-platform:5.11.0'
 }
 
+// Crash upload credentials live in an untracked file at the repo root so they
+// never sit in source. Missing file leaves the placeholders in place, which
+// the launcher treats as crash reporting disabled.
+def crashUploadProps = new Properties()
+def crashUploadFile = rootProject.file('crash-upload.properties')
+if (crashUploadFile.exists()) {
+    crashUploadFile.withInputStream { crashUploadProps.load(it) }
+}
+
 processResources {
+    // The filter closure below is not fingerprinted by Gradle, so anything it
+    // bakes must be declared as an input or a version bump ships a stale value.
+    inputs.property('version', project.version)
+    inputs.property('crashReportAccessKey', crashUploadProps.getProperty('accessKey', ''))
     filesMatching('**/*.properties') {
         filter {
             it.replace('${project.version}', project.version)
+                    .replace('${crashReportAccessKey}', crashUploadProps.getProperty('accessKey', '${crashReportAccessKey}'))
+                    .replace('${crashReportSecretKey}', crashUploadProps.getProperty('secretKey', '${crashReportSecretKey}'))
         }
     }
 }

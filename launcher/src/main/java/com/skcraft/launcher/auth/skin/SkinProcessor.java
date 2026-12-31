@@ -10,6 +10,9 @@ import java.io.IOException;
 public class SkinProcessor {
 	public static byte[] renderHead(byte[] skinData) throws IOException {
 		BufferedImage skin = ImageIO.read(new ByteArrayInputStream(skinData));
+		if (skin == null) {
+			throw new IOException("The skin is not a picture");
+		}
 
 		BufferedImage result = new BufferedImage(32, 32, BufferedImage.TYPE_INT_RGB);
 		Graphics graphics = result.getGraphics();

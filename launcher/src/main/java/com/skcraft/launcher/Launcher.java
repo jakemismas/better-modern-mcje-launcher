@@ -17,6 +17,8 @@ import com.skcraft.launcher.launch.LaunchSupervisor;
 import com.skcraft.launcher.model.minecraft.Library;
 import com.skcraft.launcher.model.minecraft.VersionManifest;
 import com.skcraft.launcher.persistence.Persistence;
+import com.skcraft.launcher.selfupdate.OpenMark;
+import com.skcraft.launcher.selfupdate.StartProgram;
 import com.skcraft.launcher.swing.SwingHelper;
 import com.skcraft.launcher.update.UpdateManager;
 import com.skcraft.launcher.util.Environment;
@@ -42,6 +44,7 @@ import java.net.URLEncoder;
 import java.util.Locale;
 import java.util.Properties;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.logging.Level;
 
 import static com.skcraft.launcher.util.SharedLocale.tr;
@@ -54,8 +57,9 @@ public final class Launcher {
 
     public static final int PROTOCOL_VERSION = 3;
 
+    private final ThreadPoolExecutor threadPool = (ThreadPoolExecutor) Executors.newCachedThreadPool();
     @Getter
-    private final ListeningExecutorService executor = MoreExecutors.listeningDecorator(Executors.newCachedThreadPool());
+    private final ListeningExecutorService executor = MoreExecutors.listeningDecorator(threadPool);
     @Getter @Setter private Supplier<Window> mainWindowSupplier = new DefaultLauncherSupplier(this);
     @Getter private final File baseDir;
     @Getter private final Properties properties;
@@ -105,7 +109,7 @@ public final class Launcher {
             }
         });
 
-        updateManager.checkForUpdate(null);
+        com.skcraft.launcher.crashreport.CrashReporter.sendKept(this);
     }
 
     /**
@@ -132,6 +136,15 @@ public final class Launcher {
         if (config.getMaxMemory() <= 0 || configMax >= available - 1) {
             config.setMaxMemory((int) (suggestedMax * 1024));
         }
+    }
+
+    /**
+     * Check whether anything runs in the background, such as the installation of a pack or a game.
+     *
+     * @return true if there is work going on
+     */
+    public boolean isWorking() {
+        return threadPool.getActiveCount() > 0;
     }
 
     /**
@@ -405,7 +418,9 @@ public final class Launcher {
      */
     public Window showLauncherWindow() {
         Window window = mainWindowSupplier.get();
+        OpenMark.writeWhenOpened(window, this);
         window.setVisible(true);
+        updateManager.checkForUpdate(window);
 
         return window;
     }
@@ -434,7 +449,9 @@ public final class Launcher {
             log.info("Using current directory " + dir.getAbsolutePath());
         }
 
-        return new Launcher(dir);
+        Launcher launcher = new Launcher(dir);
+        launcher.updateManager.setStartProgram(StartProgram.find(args, bsVersion));
+        return launcher;
     }
 
     /**

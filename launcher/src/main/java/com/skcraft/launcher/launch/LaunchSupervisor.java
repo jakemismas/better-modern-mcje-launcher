@@ -13,6 +13,7 @@ import com.skcraft.concurrency.ObservableFuture;
 import com.skcraft.launcher.Instance;
 import com.skcraft.launcher.Launcher;
 import com.skcraft.launcher.auth.Session;
+import com.skcraft.launcher.crashreport.CrashReporter;
 import com.skcraft.launcher.dialog.AccountSelectDialog;
 import com.skcraft.launcher.dialog.ProcessConsoleFrame;
 import com.skcraft.launcher.dialog.ProgressDialog;
@@ -44,6 +45,8 @@ import static com.skcraft.launcher.util.SharedLocale.tr;
 
 @Log
 public class LaunchSupervisor {
+
+    private static final long REPORT_WAIT_MS = 20 * 1000;
 
     private final Launcher launcher;
 
@@ -113,6 +116,10 @@ public class LaunchSupervisor {
 
                     @Override
                     public void onFailure(Throwable t) {
+                        // A cancelled progress dialog is the user backing out, not a failure
+                        if (!(t instanceof CancellationException)) {
+                            CrashReporter.reportUpdateFailure(launcher, instance, session, t);
+                        }
                     }
                 }, SwingExecutor.INSTANCE);
             } else {
@@ -125,6 +132,7 @@ public class LaunchSupervisor {
 
     private void launch(Window window, Instance instance, Session session, final LaunchListener listener) {
         final File extractDir = launcher.createExtractDir();
+        final Date launchStart = new Date();
 
         // Get the process
         Runner task = new Runner(launcher, instance, session, extractDir, new RuntimeVerifier(instance));
@@ -166,15 +174,25 @@ public class LaunchSupervisor {
         Futures.addCallback(future, new FutureCallback<ProcessConsoleFrame>() {
             @Override
             public void onSuccess(@Nullable ProcessConsoleFrame result) {
-                // Only close the console frame if the game exited cleanly (exit code 0)
-                // Keep it open on crash so users can see the error
-                if (result != null) {
-                    if (result.getLastExitCode() == 0) {
-                        result.dispose();
+                // A user force close (likely a hang) can surface exit code 0 or 1
+                // depending on how the destroy races the exit-code read, so it is
+                // its own trigger rather than a special case of nonzero exit.
+                if (result != null && (result.getLastExitCode() != 0 || result.isUserKilled())) {
+                    CrashReporter.reportCrash(launcher, instance, session, launchStart, result);
+
+                    if (result.isUserKilled() && result.isClosed()) {
+                        // The player also closed the window before the game had ended, so it does not come back
+                        closeAfterReport(listener);
                     } else {
                         log.warning("Game exited with code " + result.getLastExitCode() + ", keeping console open");
-                        result.requestFocus();
+                        result.setCloseAction(() -> closeAfterReport(listener));
+                        result.showEnd(tr(result.isUserKilled() ? "console.gameKilled" : "console.gameCrashed"));
                     }
+                    return;
+                }
+
+                if (result != null) {
+                    result.dispose();
                 }
                 // gameStarted was only invoked on success above, so only call gameClosed on success
                 listener.gameClosed();
@@ -185,9 +203,21 @@ public class LaunchSupervisor {
                 // likely user cancellation
                 if (!(t instanceof CancellationException)) {
                     log.info("Process failure: " + t.getLocalizedMessage());
+                    CrashReporter.reportLaunchFailure(launcher, instance, session, t);
                 }
             }
         }, SwingExecutor.INSTANCE);
+    }
+
+    /**
+     * End the launcher once the crash report is out. Not a daemon thread and not
+     * the event thread: the window is already gone and nothing else may be left.
+     */
+    private static void closeAfterReport(final LaunchListener listener) {
+        new Thread(() -> {
+            CrashReporter.awaitReports(REPORT_WAIT_MS);
+            listener.gameClosed();
+        }, "MCJE-Exit").start();
     }
 
     @RequiredArgsConstructor

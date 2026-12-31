@@ -12,11 +12,14 @@ where powershell >nul 2>&1
 if %ERRORLEVEL% NEQ 0 (
     echo ERROR: PowerShell is required but not found.
     echo Please install PowerShell or run the build script manually.
-    pause
+    timeout /t 60
     exit /b 1
 )
 
 REM Run the PowerShell build script
-powershell -ExecutionPolicy Bypass -File "%~dp0build-installer.ps1"
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0build-installer.ps1" %*
+set "RESULT=%ERRORLEVEL%"
 
-pause
+REM Time to read the result after a double-click, but never wait for a key for ever
+timeout /t 60
+exit /b %RESULT%

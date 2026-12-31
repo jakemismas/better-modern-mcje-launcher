@@ -1,6 +1,7 @@
 package com.skcraft.launcher.auth.microsoft;
 
 import com.skcraft.launcher.auth.AuthenticationException;
+import com.skcraft.launcher.auth.LoginUnavailableException;
 import com.skcraft.launcher.auth.microsoft.model.*;
 import com.skcraft.launcher.util.HttpRequest;
 import com.skcraft.launcher.util.SharedLocale;
@@ -14,14 +15,20 @@ public class MinecraftServicesAuthorizer {
 	private static final URL MC_SERVICES_LOGIN = url("https://api.minecraftservices.com/authentication/login_with_xbox");
 	private static final URL MC_SERVICES_PROFILE = url("https://api.minecraftservices.com/minecraft/profile");
 
-	public static McAuthResponse authorizeWithMinecraft(XboxAuthorization auth) throws IOException, InterruptedException {
+	public static McAuthResponse authorizeWithMinecraft(XboxAuthorization auth)
+			throws IOException, InterruptedException, AuthenticationException {
 		McAuthRequest request = new McAuthRequest("XBL3.0 x=" + auth.getCombinedToken());
 
 		return HttpRequest.post(MC_SERVICES_LOGIN)
 				.bodyJson(request)
 				.header("Accept", "application/json")
 				.execute()
-				.expectResponseCode(200)
+				.expectResponseCodeOr(200, req -> {
+					LoginUnavailableException.checkOutage(req);
+
+					return new AuthenticationException("Minecraft services answered " + req.getResponseCode(),
+							SharedLocale.tr("login.minecraft.refused"));
+				})
 				.returnContent()
 				.asJson(McAuthResponse.class);
 	}
@@ -37,21 +44,23 @@ public class MinecraftServicesAuthorizer {
 				.header("Authorization", authorization)
 				.execute()
 				.expectResponseCodeOr(200, req -> {
-					HttpRequest.BufferedResponse content = req.returnContent();
-					if (content.asBytes().length == 0) {
-						return new AuthenticationException("Got empty response from Minecraft services",
-								SharedLocale.tr("login.minecraft.error", req.getResponseCode()));
+					LoginUnavailableException.checkOutage(req);
+					McServicesError error;
+					try {
+						error = req.returnContent().asJson(McServicesError.class);
+					} catch (IOException | IllegalArgumentException e) {
+						// Refused without a reason
+						error = new McServicesError();
 					}
 
-					McServicesError error = content.asJson(McServicesError.class);
-
-					if (error.getError().equals("NOT_FOUND")) {
+					if ("NOT_FOUND".equals(error.getError())) {
 						return new AuthenticationException("No Minecraft profile",
 								SharedLocale.tr("login.minecraftNotOwnedError"));
 					}
 
-					return new AuthenticationException(error.getErrorMessage(),
-							SharedLocale.tr("login.minecraft.error", error.getErrorMessage()));
+					return new AuthenticationException("Minecraft services answered " + req.getResponseCode() + ", "
+							+ error.getError() + ": " + error.getErrorMessage(),
+							SharedLocale.tr("login.minecraft.refused"));
 				})
 				.returnContent()
 				.asJson(McProfileResponse.class);

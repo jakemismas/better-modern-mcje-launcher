@@ -10,7 +10,13 @@ application {
 
 dependencies {
     implementation project(path: ':launcher')
-    implementation 'com.github.insubstantial:substance:7.3'
+    // CottonMC insubstantial fork, vendored. The Maven Central substance:7.3 is the
+    // 2014 original whose skin registration silently fails on modern JVMs, so every
+    // themed component NPEs at startup (getCurrentSkin null). Commit 6f94ab7 swapped
+    // to it when the CottonMC repo (bbkr.space) died and the build stopped resolving;
+    // the build went green but the launcher shipped broken. These are the exact bytes
+    // extracted from the proven-working 4.7 player jar. Never swap back to Central.
+    implementation files('libs/substance-cottonmc-7.3.1.jar')
     implementation 'net.java.dev.jna:jna-platform:5.11.0'
 }
 

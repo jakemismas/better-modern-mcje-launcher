@@ -4,6 +4,9 @@
 # 2. Builds the launcher bootstrap
 # 3. Creates the EXE wrapper using Launch4j
 # 4. Builds the installer using Inno Setup
+#
+# -SkipJavaDownload  no internet: keeps the jre folder, or unpacks the newest downloaded zip when the folder is not usable
+# -SkipBuild         takes the newest launcher-bootstrap jar that is already built
 
 param(
     [switch]$SkipJavaDownload,
@@ -22,6 +25,37 @@ $DistDir = "$ProjectRoot\dist\windows"
 
 # URLs
 $AdoptiumApiUrl = "https://api.adoptium.net/v3/assets/latest/$JavaVersion/hotspot"
+
+function Stop-Build([string]$Message) {
+    Write-Host ""
+    Write-Host "  BUILD STOPPED: $Message" -ForegroundColor Red
+    exit 1
+}
+
+function Test-Jre {
+    # The program only looks for jre\bin\javaw.exe, the game needs jre\bin\java.exe
+    return (Test-Path "$JreDir\bin\javaw.exe") -and (Test-Path "$JreDir\bin\java.exe") -and (Test-Path "$JreDir\lib\modules")
+}
+
+function Expand-Jre([string]$ZipPath) {
+    Write-Host "  Extracting $ZipPath..."
+    $tempDir = "$ScriptDir\temp_jre"
+    foreach ($dir in @($JreDir, $tempDir)) {
+        if (Test-Path $dir) {
+            Remove-Item -Recurse -Force $dir
+        }
+    }
+
+    Expand-Archive -Path $ZipPath -DestinationPath $tempDir -Force
+
+    # The target has to exist: moving several folders to a missing one turns the first of them (bin) into jre itself
+    New-Item -ItemType Directory -Force -Path $JreDir | Out-Null
+    $extractedDir = Get-ChildItem $tempDir -Directory | Select-Object -First 1
+    Move-Item -Path "$($extractedDir.FullName)\*" -Destination $JreDir -Force
+    Remove-Item -Recurse -Force $tempDir
+
+    Write-Host "  JRE extracted to: $JreDir" -ForegroundColor Green
+}
 
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "  MCJE Launcher Windows Installer Build" -ForegroundColor Cyan
@@ -60,20 +94,7 @@ if (-not $SkipJavaDownload) {
             Write-Host "  Using cached download: $zipPath"
         }
 
-        # Extract JRE
-        Write-Host "  Extracting JRE..."
-        if (Test-Path $JreDir) {
-            Remove-Item -Recurse -Force $JreDir
-        }
-
-        Expand-Archive -Path $zipPath -DestinationPath "$ScriptDir\temp_jre" -Force
-
-        # Move contents from nested folder to jre directory
-        $extractedDir = Get-ChildItem "$ScriptDir\temp_jre" | Select-Object -First 1
-        Move-Item -Path "$($extractedDir.FullName)\*" -Destination $JreDir -Force
-        Remove-Item -Recurse -Force "$ScriptDir\temp_jre"
-
-        Write-Host "  JRE extracted to: $JreDir" -ForegroundColor Green
+        Expand-Jre $zipPath
     }
     catch {
         Write-Host "  Error downloading Java: $_" -ForegroundColor Red
@@ -81,6 +102,17 @@ if (-not $SkipJavaDownload) {
     }
 } else {
     Write-Host "[2/5] Skipping Java download (using existing)" -ForegroundColor Gray
+    if (-not (Test-Jre)) {
+        $cachedZip = Get-ChildItem "$ScriptDir\OpenJDK${JavaVersion}U-jre_x64_windows_hotspot_*.zip" |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($cachedZip) {
+            Expand-Jre $cachedZip.FullName
+        }
+    }
+}
+
+if (-not (Test-Jre)) {
+    Stop-Build "The bundled Java is not complete. $JreDir\bin\javaw.exe, bin\java.exe and lib\modules must exist. Run this script again without -SkipJavaDownload."
 }
 
 # Step 2: Build launcher bootstrap
@@ -88,7 +120,7 @@ if (-not $SkipBuild) {
     Write-Host "[3/5] Building launcher bootstrap..." -ForegroundColor Yellow
     Push-Location $ProjectRoot
     try {
-        & .\gradlew.bat :launcher-bootstrap:shadowJar --no-daemon
+        & .\gradlew.bat :launcher-bootstrap:clean :launcher-bootstrap:shadowJar --no-daemon
         if ($LASTEXITCODE -ne 0) {
             throw "Gradle build failed"
         }
@@ -101,56 +133,46 @@ if (-not $SkipBuild) {
     Write-Host "[3/5] Skipping build (using existing)" -ForegroundColor Gray
 }
 
-# Copy bootstrap JAR to a fixed name for Inno Setup
-$bootstrapJar = Get-ChildItem "$ProjectRoot\launcher-bootstrap\build\libs\launcher-bootstrap-*.jar" | Select-Object -First 1
+# Copy bootstrap JAR to a fixed name for Inno Setup. The newest one: jars of earlier versions may still lie beside it
+$bootstrapJar = Get-ChildItem "$ProjectRoot\launcher-bootstrap\build\libs\launcher-bootstrap-*.jar" -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if ($bootstrapJar) {
     Copy-Item $bootstrapJar.FullName "$ScriptDir\launcher-bootstrap.jar" -Force
-    Write-Host "  Copied bootstrap JAR to: $ScriptDir\launcher-bootstrap.jar" -ForegroundColor Green
+    Write-Host "  Copied $($bootstrapJar.Name) to: $ScriptDir\launcher-bootstrap.jar" -ForegroundColor Green
 } else {
-    Write-Host "  ERROR: Bootstrap JAR not found!" -ForegroundColor Red
-    exit 1
+    Stop-Build "No launcher-bootstrap jar in $ProjectRoot\launcher-bootstrap\build\libs. Run this script again without -SkipBuild."
 }
 
 # Step 3: Check for icon file
 Write-Host "[4/5] Checking resources..." -ForegroundColor Yellow
 $iconPath = "$ResourcesDir\icon.ico"
 if (-not (Test-Path $iconPath)) {
-    Write-Host "  WARNING: icon.ico not found at $iconPath" -ForegroundColor Yellow
-    Write-Host "  Please create an icon file or the installer will fail." -ForegroundColor Yellow
-    Write-Host ""
     Write-Host "  You can create an ICO file from a PNG using online tools like:" -ForegroundColor Cyan
     Write-Host "  - https://convertico.com/" -ForegroundColor Cyan
     Write-Host "  - https://icoconvert.com/" -ForegroundColor Cyan
     Write-Host ""
     Write-Host "  Use the icon from: launcher\src\main\resources\com\skcraft\launcher\icon.png" -ForegroundColor Cyan
-
-    # Create a placeholder message
-    Write-Host ""
-    $continue = Read-Host "Continue without icon? (y/n)"
-    if ($continue -ne "y") {
-        exit 1
-    }
+    Stop-Build "The icon is missing: $iconPath"
 }
 
-# Step 4: Create EXE wrapper (using Launch4j if available, otherwise use VBS wrapper)
+# Step 4: Create EXE wrapper
 Write-Host "[5/5] Creating launcher executable..." -ForegroundColor Yellow
 
 $launch4jPath = "C:\Program Files (x86)\Launch4j\launch4jc.exe"
 $launch4jAltPath = "C:\Program Files\Launch4j\launch4jc.exe"
 
-if (Test-Path $launch4jPath) {
-    Write-Host "  Using Launch4j at: $launch4jPath"
-    & $launch4jPath "$ScriptDir\launch4j-config.xml"
-} elseif (Test-Path $launch4jAltPath) {
-    Write-Host "  Using Launch4j at: $launch4jAltPath"
-    & $launch4jAltPath "$ScriptDir\launch4j-config.xml"
-} else {
-    Write-Host "  Launch4j not found - creating batch wrapper instead" -ForegroundColor Yellow
-    Write-Host "  For a proper EXE, install Launch4j from: https://launch4j.sourceforge.net/" -ForegroundColor Cyan
+if (-not (Test-Path $launch4jPath)) {
+    $launch4jPath = $launch4jAltPath
+}
+if (-not (Test-Path $launch4jPath)) {
+    Stop-Build "Launch4j not found. Install it from https://launch4j.sourceforge.net/"
+}
 
-    # Use the VBS script as the launcher (rename to .exe won't work, but we can use a different approach)
-    # Create a wrapper batch that can be called
-    Copy-Item "$ResourcesDir\launcher.bat" "$ResourcesDir\launcher.exe.bat" -Force
+Write-Host "  Using Launch4j at: $launch4jPath"
+& $launch4jPath "$ScriptDir\launch4j-config.xml"
+if ($LASTEXITCODE -ne 0) {
+    # Otherwise the setup would silently carry the program of an earlier build
+    Stop-Build "Launch4j failed with code $LASTEXITCODE"
 }
 
 # Step 5: Build installer with Inno Setup
@@ -160,16 +182,16 @@ Write-Host "[FINAL] Building installer with Inno Setup..." -ForegroundColor Yell
 $innoPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
 $innoAltPath = "C:\Program Files\Inno Setup 6\ISCC.exe"
 
-if (Test-Path $innoPath) {
-    & $innoPath "$ScriptDir\MCJELauncher.iss"
-} elseif (Test-Path $innoAltPath) {
-    & $innoAltPath "$ScriptDir\MCJELauncher.iss"
-} else {
-    Write-Host "  Inno Setup not found!" -ForegroundColor Red
-    Write-Host "  Please install Inno Setup 6 from: https://jrsoftware.org/isinfo.php" -ForegroundColor Cyan
-    Write-Host ""
-    Write-Host "  After installing, run this script again." -ForegroundColor Yellow
-    exit 1
+if (-not (Test-Path $innoPath)) {
+    $innoPath = $innoAltPath
+}
+if (-not (Test-Path $innoPath)) {
+    Stop-Build "Inno Setup 6 not found. Install it from https://jrsoftware.org/isinfo.php"
+}
+
+& $innoPath "$ScriptDir\MCJELauncher.iss"
+if ($LASTEXITCODE -ne 0) {
+    Stop-Build "Inno Setup failed with code $LASTEXITCODE"
 }
 
 Write-Host ""

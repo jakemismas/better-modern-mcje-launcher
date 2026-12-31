@@ -17,6 +17,7 @@ import java.awt.*;
 import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
 import java.io.PrintWriter;
+import java.util.concurrent.TimeUnit;
 
 import static com.skcraft.launcher.util.SharedLocale.tr;
 
@@ -24,14 +25,24 @@ import static com.skcraft.launcher.util.SharedLocale.tr;
  * A version of the console window that can manage a process.
  */
 public class ProcessConsoleFrame extends ConsoleFrame {
-    
+
+    /** The game saves its world before it ends, and that can take a while. */
+    private static final int KILL_GRACE_SECONDS = 30;
+
     private JButton killButton;
     private JButton minimizeButton;
     private TrayIcon trayIcon;
+    private final JPanel endPanel = new JPanel(new BorderLayout(0, 4));
+    private final JLabel endLabel = new JLabel();
+    private final JLabel reportLabel = new JLabel();
 
     @Getter private Process process;
     @Getter @Setter private boolean killOnClose;
     @Getter private int lastExitCode = 0;
+    @Getter private boolean userKilled = false;
+    @Getter private boolean closed = false;
+    /** Called once when the player closes the window. */
+    @Setter private Runnable closeAction;
 
     private PrintWriter processOut;
 
@@ -94,21 +105,74 @@ public class ProcessConsoleFrame extends ConsoleFrame {
         }
 
         super.performClose();
+        closed = true;
+
+        Runnable action = closeAction;
+        closeAction = null;
+        if (action != null) {
+            action.run();
+        }
+    }
+
+    /**
+     * Show above the log how the game ended, and bring the window back if it
+     * was hidden.
+     *
+     * @param message a sentence for the player
+     */
+    public void showEnd(String message) {
+        endLabel.setText(message);
+        endPanel.setVisible(true);
+        closed = false;
+        setExtendedState(getExtendedState() & ~ICONIFIED);
+        reshow();
+        toFront();
+    }
+
+    /**
+     * Show what becomes of the crash report. Can be called from any thread.
+     *
+     * @param message a sentence for the player
+     */
+    public void setReportState(final String message) {
+        SwingUtilities.invokeLater(() -> reportLabel.setText(message));
     }
 
     private void performKill() {
-        if (!confirmKill()) {
+        // The tray menu still offers this after the game has ended
+        if (!hasProcess() || !confirmKill()) {
             return;
         }
 
         synchronized (this) {
             if (hasProcess()) {
+                // A user-requested kill exits nonzero; remember it so the crash
+                // reporter does not treat a force close as a crash.
+                userKilled = true;
                 process.destroy();
+                forceAfterGrace(process);
                 setProcess(null);
             }
         }
 
         updateComponents();
+    }
+
+    /**
+     * On a Mac destroy() only asks politely, and a game that hangs while it shuts down never answers.
+     */
+    private static void forceAfterGrace(final Process process) {
+        Thread thread = new Thread(() -> {
+            try {
+                if (!process.waitFor(KILL_GRACE_SECONDS, TimeUnit.SECONDS)) {
+                    process.destroyForcibly();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }, "MCJE-ForceClose");
+        thread.setDaemon(true);
+        thread.start();
     }
 
     protected void initComponents() {
@@ -119,7 +183,19 @@ public class ProcessConsoleFrame extends ConsoleFrame {
         buttonsPanel.addGlue();
         buttonsPanel.addElement(killButton);
         buttonsPanel.addElement(minimizeButton);
-        
+
+        endLabel.setFont(endLabel.getFont().deriveFont(Font.BOLD, 16f));
+        endLabel.setForeground(new Color(0xFF7F00));
+        endPanel.setBorder(BorderFactory.createEmptyBorder(2, 10, 10, 10));
+        endPanel.add(endLabel, BorderLayout.NORTH);
+        endPanel.add(reportLabel, BorderLayout.CENTER);
+        endPanel.setVisible(false);
+
+        JPanel topPanel = new JPanel(new BorderLayout());
+        topPanel.add(buttonsPanel, BorderLayout.NORTH);
+        topPanel.add(endPanel, BorderLayout.CENTER);
+        add(topPanel, BorderLayout.NORTH);
+
         killButton.addActionListener(new ActionListener() {
             @Override
             public void actionPerformed(ActionEvent e) {

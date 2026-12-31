@@ -5,7 +5,11 @@
 ; 3. Creates Start Menu and Desktop shortcuts
 
 #define MyAppName "MCJE Launcher"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
+; Stops the build, instead of making a setup whose program finds no Java
+#if !FileExists(AddBackslash(SourcePath) + "jre\bin\javaw.exe") || !FileExists(AddBackslash(SourcePath) + "jre\bin\java.exe")
+  #error The bundled Java is not complete: jre\bin\javaw.exe and jre\bin\java.exe must exist. Run build-installer.ps1.
+#endif
 #define MyAppPublisher "MCJE"
 #define MyAppURL "https://mcje-bucket.sfo3.digitaloceanspaces.com/"
 #define MyAppExeName "MCJE Launcher.exe"
@@ -37,6 +41,9 @@ WizardStyle=modern
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 
+; The check in PrepareToInstall asks the player instead: closing by force could end a running game
+CloseApplications=no
+
 ; Uninstaller
 UninstallDisplayIcon={app}\resources\icon.ico
 UninstallDisplayName={#MyAppName}
@@ -50,6 +57,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"
+
+[InstallDelete]
+; Setup 1.0.0 put the files of jre\bin directly into jre. Only this folder, it holds nothing of the player
+Type: filesandordirs; Name: "{app}\jre"
 
 [Files]
 ; Java 21 Runtime (bundled)
@@ -104,6 +115,45 @@ end;
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
   Result := True;
+end;
+
+// A running launcher keeps its jar open, a running game keeps the bundled Java open.
+function IsInUse(const FileName: String): Boolean;
+var
+  Stream: TFileStream;
+  I: Integer;
+begin
+  Result := False;
+  if not FileExists(FileName) then
+    Exit;
+  // Virus scanners open files for a moment, so one refusal is not enough
+  for I := 1 to 4 do
+  begin
+    try
+      Stream := TFileStream.Create(FileName, fmOpenRead or fmShareExclusive);
+      Stream.Free;
+      Result := False;
+      Exit;
+    except
+      Result := True;
+      Sleep(500);
+    end;
+  end;
+end;
+
+// Replacing the Java of a running launcher would leave half of the old and half of the new one
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  while IsInUse(ExpandConstant('{app}\launcher-bootstrap.jar')) or IsInUse(ExpandConstant('{app}\jre\lib\modules')) do
+  begin
+    if SuppressibleMsgBox('The MCJE Launcher or a game started with it is still open. Please close it, then press Retry.',
+      mbError, MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then
+    begin
+      Result := 'The MCJE Launcher or a game started with it is still open. Nothing was changed. Please close it and start the setup again.';
+      Exit;
+    end;
+  end;
 end;
 
 // Check if running on 64-bit Windows

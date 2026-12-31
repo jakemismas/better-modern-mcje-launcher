@@ -37,6 +37,10 @@ public class InstanceList {
 
     private final Launcher launcher;
     @Getter private final List<Instance> instances = new ArrayList<Instance>();
+    /** Whether the server has said that this launcher is too old. */
+    @Getter private volatile boolean updateRequired = false;
+    /** Number of the newest refresh. An older one must not change anything any more. */
+    private int refresh = 0;
 
     /**
      * Create a new instance list.
@@ -64,6 +68,18 @@ public class InstanceList {
      */
     public synchronized int size() {
         return instances.size();
+    }
+
+    /**
+     * Throw away the result of a refresh that is still under way, because the player is about to change an instance.
+     * The refresh may have read the instance before that, and the next start would then trust the old state.
+     */
+    public synchronized void discardRefresh() {
+        refresh++;
+    }
+
+    private synchronized boolean isNewest(int number) {
+        return number == refresh;
     }
 
     /**
@@ -100,9 +116,13 @@ public class InstanceList {
     }
 
     public final class Enumerator implements Callable<InstanceList>, ProgressObservable {
+        private final int number;
         private ProgressObservable progress = new DefaultProgress(-1, null);
 
         private Enumerator() {
+            synchronized (InstanceList.this) {
+                number = ++refresh;
+            }
         }
 
         @Override
@@ -129,6 +149,7 @@ public class InstanceList {
             }
 
             progress = new DefaultProgress(0.3, SharedLocale.tr("instanceLoader.checkingRemote"));
+            updateRequired = false;
 
             try {
                 URL packagesURL = launcher.getPackagesURL();
@@ -140,7 +161,8 @@ public class InstanceList {
                         .returnContent()
                         .asJson(PackageList.class);
 
-                if (packages.getMinimumVersion() > Launcher.PROTOCOL_VERSION) {
+                updateRequired = packages.getMinimumVersion() > Launcher.PROTOCOL_VERSION;
+                if (updateRequired) {
                     throw new LauncherException("Update required", SharedLocale.tr("errors.updateRequiredError"));
                 }
 
@@ -162,7 +184,9 @@ public class InstanceList {
                             if (instance.getVersion() == null || !instance.getVersion().equals(manifest.getVersion())) {
                                 instance.setUpdatePending(true);
                                 instance.setVersion(manifest.getVersion());
-                                Persistence.commitAndForget(instance);
+                                if (isNewest(number)) {
+                                    Persistence.commitAndForget(instance);
+                                }
                                 log.info(instance.getName() + " requires an update to " + manifest.getVersion());
                             }
                         }
@@ -188,12 +212,18 @@ public class InstanceList {
                     }
                 }
             } catch (IOException e) {
-                throw new IOException("The list of modpacks could not be downloaded.", e);
+                throw new LauncherException(e, SharedLocale.tr("errors.packListError"));
             } finally {
+                // In order from the start, because the window may ask for a row before it sorts the list
+                List<Instance> all = new ArrayList<Instance>(local);
+                all.addAll(remote);
+                Collections.sort(all);
+
                 synchronized (InstanceList.this) {
-                    instances.clear();
-                    instances.addAll(local);
-                    instances.addAll(remote);
+                    if (isNewest(number)) {
+                        instances.clear();
+                        instances.addAll(all);
+                    }
 
                     log.info(instances.size() + " instance(s) enumerated.");
                 }

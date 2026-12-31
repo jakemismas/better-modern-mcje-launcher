@@ -78,11 +78,11 @@ echo "  JRE extracted to: $APP_BUNDLE/Contents/PlugIns/jre"
 # Step 2: Build launcher bootstrap
 echo "[3/6] Building launcher bootstrap..."
 cd "$PROJECT_ROOT"
-./gradlew :launcher-bootstrap:shadowJar --no-daemon
+./gradlew :launcher-bootstrap:clean :launcher-bootstrap:shadowJar --no-daemon
 echo "  Bootstrap built successfully"
 
-# Copy bootstrap JAR
-BOOTSTRAP_JAR=$(ls "$PROJECT_ROOT/launcher-bootstrap/build/libs/launcher-bootstrap-"*.jar | head -1)
+# Copy bootstrap JAR. The newest one: jars of earlier versions may still lie beside it
+BOOTSTRAP_JAR=$(ls -t "$PROJECT_ROOT/launcher-bootstrap/build/libs/launcher-bootstrap-"*.jar | head -1)
 cp "$BOOTSTRAP_JAR" "$APP_BUNDLE/Contents/Resources/launcher-bootstrap.jar"
 echo "  Copied: $BOOTSTRAP_JAR"
 
@@ -96,7 +96,7 @@ cat > "$APP_BUNDLE/Contents/MacOS/MCJE Launcher" << 'EOF'
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
 # Path to bundled Java
-JAVA_HOME="$APP_DIR/PlugIns/jre/Contents/Home"
+export JAVA_HOME="$APP_DIR/PlugIns/jre/Contents/Home"
 JAVA_EXE="$JAVA_HOME/bin/java"
 
 # Path to bootstrap JAR
@@ -114,13 +114,18 @@ if [ ! -f "$BOOTSTRAP_JAR" ]; then
     exit 1
 fi
 
-# Launch the bootstrap
+# Go on after a failed exec, otherwise the script ends without a word when this Mac cannot run the packed Java
+shopt -s execfail
+
+# Launch the bootstrap. Never with -XstartOnFirstThread: Java then shows no window, only the game needs that switch
 exec "$JAVA_EXE" \
-    -XstartOnFirstThread \
     -Xdock:name="MCJE Launcher" \
     -Xdock:icon="$APP_DIR/Resources/icon.icns" \
     -jar "$BOOTSTRAP_JAR" \
     "$@"
+
+osascript -e 'display dialog "The MCJE Launcher cannot run on this Mac.\n\nIt only works on Macs with an Apple chip (M1 or newer). If this Mac has one, please download the launcher again." with title "MCJE Launcher Error" buttons {"OK"} default button 1 with icon stop'
+exit 1
 EOF
 chmod +x "$APP_BUNDLE/Contents/MacOS/MCJE Launcher"
 
@@ -149,12 +154,19 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     <string>1.0.0</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
+    <key>LSArchitecturePriority</key>
+    <array>
+        <string>arm64</string>
+        <string>x86_64</string>
+    </array>
     <key>LSMinimumSystemVersion</key>
     <string>10.13</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Voice chat in the game needs the microphone.</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.games</string>
     <key>NSHumanReadableCopyright</key>

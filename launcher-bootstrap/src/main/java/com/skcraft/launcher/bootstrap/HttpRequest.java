@@ -32,7 +32,8 @@ import static com.skcraft.launcher.bootstrap.BootstrapUtils.closeQuietly;
 @Log
 public class HttpRequest implements Closeable, ProgressObservable {
 
-    private static final int READ_TIMEOUT = 1000 * 60 * 10;
+    private static final int CONNECT_TIMEOUT = 1000 * 15;
+    private static final int READ_TIMEOUT = 1000 * 30;
     private static final int READ_BUFFER_SIZE = 1024 * 8;
 
     private final Map<String, String> headers = new HashMap<String, String>();
@@ -44,6 +45,8 @@ public class HttpRequest implements Closeable, ProgressObservable {
     private HttpURLConnection conn;
     private InputStream inputStream;
     private int redirectCount;
+    private int connectTimeout = CONNECT_TIMEOUT;
+    private int readTimeout = READ_TIMEOUT;
 
     private long contentLength = -1;
     private long readBytes = 0;
@@ -80,6 +83,19 @@ public class HttpRequest implements Closeable, ProgressObservable {
      */
     public HttpRequest header(String key, String value) {
         headers.put(key, value);
+        return this;
+    }
+
+    /**
+     * Set how long to wait for the server.
+     *
+     * @param connect milliseconds for the connection
+     * @param read    milliseconds without any data
+     * @return this object
+     */
+    public HttpRequest timeout(int connect, int read) {
+        connectTimeout = connect;
+        readTimeout = read;
         return this;
     }
 
@@ -136,7 +152,8 @@ public class HttpRequest implements Closeable, ProgressObservable {
         conn.setRequestMethod(method);
         conn.setUseCaches(false);
         conn.setDoOutput(true);
-        conn.setReadTimeout(READ_TIMEOUT);
+        conn.setConnectTimeout(connectTimeout);
+        conn.setReadTimeout(readTimeout);
 
         conn.connect();
 
@@ -198,6 +215,20 @@ public class HttpRequest implements Closeable, ProgressObservable {
         }
 
         return conn.getResponseCode();
+    }
+
+    /**
+     * Get the length the server announced.
+     *
+     * @return the length in bytes, or -1 if it is not known
+     */
+    public long getContentLength() {
+        try {
+            String field = conn.getHeaderField("Content-Length");
+            return field != null ? Math.max(-1, Long.parseLong(field)) : -1;
+        } catch (NumberFormatException e) {
+            return -1;
+        }
     }
 
     /**
@@ -271,16 +302,7 @@ public class HttpRequest implements Closeable, ProgressObservable {
     public HttpRequest saveContent(OutputStream out) throws IOException, InterruptedException {
         BufferedInputStream bis;
 
-        try {
-            String field = conn.getHeaderField("Content-Length");
-            if (field != null) {
-                long len = Long.parseLong(field);
-                if (len >= 0) { // Let's just not deal with really big numbers
-                    contentLength = len;
-                }
-            }
-        } catch (NumberFormatException e) {
-        }
+        contentLength = getContentLength();
 
         try {
             bis = new BufferedInputStream(inputStream);
@@ -291,6 +313,11 @@ public class HttpRequest implements Closeable, ProgressObservable {
                 out.write(data, 0, len);
                 readBytes += len;
                 checkInterrupted();
+            }
+
+            // Java reports a connection that broke off as a normal end
+            if (contentLength >= 0 && readBytes != contentLength) {
+                throw new IOException("Got " + readBytes + " of " + contentLength + " bytes from " + url);
             }
         } finally {
             close();

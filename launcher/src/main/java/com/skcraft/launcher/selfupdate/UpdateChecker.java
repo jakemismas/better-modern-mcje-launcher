@@ -6,22 +6,24 @@
 
 package com.skcraft.launcher.selfupdate;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.skcraft.launcher.Launcher;
-import com.skcraft.launcher.LauncherException;
 import com.skcraft.launcher.util.HttpRequest;
-import com.skcraft.launcher.util.SharedLocale;
 import lombok.NonNull;
 import lombok.extern.java.Log;
 
+import java.io.ByteArrayOutputStream;
 import java.net.URL;
 import java.util.concurrent.Callable;
 
 /**
- * A worker that checks for an update to the launcher. A URL is returned
- * if there is an update to be downloaded.
+ * A worker that checks for an update to the launcher. The version that is out is returned
+ * if it is newer than this one, otherwise null.
  */
 @Log
 public class UpdateChecker implements Callable<LatestVersionInfo> {
+
+    private static final int LARGEST_ANSWER = 64 * 1024;
 
     private final Launcher launcher;
 
@@ -31,31 +33,24 @@ public class UpdateChecker implements Callable<LatestVersionInfo> {
 
     @Override
     public LatestVersionInfo call() throws Exception {
-        try {
-            UpdateChecker.log.info("Checking for update...");
+        UpdateChecker.log.info("Checking for update...");
 
-            URL url = HttpRequest.url(launcher.getProperties().getProperty("selfUpdateUrl"));
+        URL url = HttpRequest.url(launcher.getProperties().getProperty("selfUpdateUrl"));
+        ByteArrayOutputStream answer = new ByteArrayOutputStream();
+        SelfUpdater.download(url, answer, LARGEST_ANSWER, null);
 
-            LatestVersionInfo versionInfo = HttpRequest.get(url)
-                    .execute()
-                    .expectResponseCode(200)
-                    .returnContent()
-                    .asJson(LatestVersionInfo.class);
+        LatestVersionInfo versionInfo = new ObjectMapper().readValue(answer.toByteArray(), LatestVersionInfo.class);
+        ComparableVersion current = new ComparableVersion(launcher.getVersion());
+        ComparableVersion latest = new ComparableVersion(versionInfo.getVersion());
 
-            ComparableVersion current = new ComparableVersion(launcher.getVersion());
-            ComparableVersion latest = new ComparableVersion(versionInfo.getVersion());
+        UpdateChecker.log.info("Latest version is " + latest + ", while current is " + current);
 
-            UpdateChecker.log.info("Latest version is " + latest + ", while current is " + current);
-
-            if (latest.compareTo(current) >= 1) {
-                UpdateChecker.log.info("Update available at " + versionInfo.getUrl());
-                return versionInfo;
-            } else {
-                UpdateChecker.log.info("No update required.");
-                return null;
-            }
-        } catch (Exception e) {
-            throw new LauncherException(e, SharedLocale.tr("errors.selfUpdateCheckError"));
+        if (latest.compareTo(current) >= 1) {
+            UpdateChecker.log.info("Update available at " + versionInfo.getUrl());
+            return versionInfo;
+        } else {
+            UpdateChecker.log.info("No update required.");
+            return null;
         }
     }
 

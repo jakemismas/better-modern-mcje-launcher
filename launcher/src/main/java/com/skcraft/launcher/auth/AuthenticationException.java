@@ -29,6 +29,11 @@ public class AuthenticationException extends LauncherException {
         this.invalidatedSession = invalidatedSession;
     }
 
+    public AuthenticationException(String message, String localizedMessage, boolean invalidatedSession) {
+        super(message, localizedMessage);
+        this.invalidatedSession = invalidatedSession;
+    }
+
     public AuthenticationException(Throwable cause, String localizedMessage) {
         super(cause, localizedMessage);
     }

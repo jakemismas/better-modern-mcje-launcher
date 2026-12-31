@@ -22,6 +22,7 @@ import com.skcraft.launcher.model.minecraft.*;
 import com.skcraft.launcher.persistence.Persistence;
 import com.skcraft.launcher.util.Environment;
 import com.skcraft.launcher.util.Platform;
+import com.skcraft.launcher.util.Redactor;
 import com.skcraft.launcher.util.SharedLocale;
 import lombok.Getter;
 import lombok.NonNull;
@@ -157,7 +158,8 @@ public class Runner implements Callable<Process>, ProgressObservable {
 
         ProcessBuilder processBuilder = new ProcessBuilder(builder.buildCommand());
         processBuilder.directory(instance.getContentDir());
-        Runner.log.info("Launching: " + builder);
+        Runner.log.info("Launching: " + Redactor.redact(builder.toString(),
+                session.getAccessToken(), session.getSessionToken(), config.getProxyPassword()));
         checkInterrupted();
 
         progress = new DefaultProgress(1, SharedLocale.tr("runner.startingJava"));
@@ -277,10 +279,10 @@ public class Runner implements Callable<Process>, ProgressObservable {
         builder.setPermGen(permGen);
 
         JavaRuntime selectedRuntime = Optional.ofNullable(instance.getSettings().getRuntime())
-                .orElseGet(() -> Optional.ofNullable(versionManifest.getJavaVersion())
-                        .flatMap(JavaRuntimeFinder::findBestJavaRuntime)
-                        .orElse(config.getJavaRuntime())
-                );
+                .filter(runtime -> JavaRuntimeFinder.hasJavaBinary(runtime.getDir()))
+                .orElseGet(() -> JavaRuntimeFinder
+                        .findRuntimeForGame(versionManifest.getJavaVersion(), config.getJavaRuntime())
+                        .orElse(null));
 
         // Builder defaults to the PATH `java` if the runtime is null
         builder.setRuntime(selectedRuntime);

@@ -11,6 +11,7 @@ import com.skcraft.launcher.swing.LinedBoxPanel;
 import com.skcraft.launcher.swing.MessageLog;
 import com.skcraft.launcher.swing.SwingHelper;
 import com.skcraft.launcher.util.PastebinPoster;
+import com.skcraft.launcher.util.Redactor;
 import com.skcraft.launcher.util.SharedLocale;
 import lombok.Getter;
 import lombok.NonNull;
@@ -129,7 +130,7 @@ public class ConsoleFrame extends JFrame {
      * Send the contents of the message log to a pastebin.
      */
     private void pastebinLog() {
-        String text = messageLog.getPastableText();
+        String text = Redactor.redact(messageLog.getPastableText());
         // Not really bytes!
         messageLog.log(tr("console.pasteUploading", text.length()), messageLog.asHighlighted());
 

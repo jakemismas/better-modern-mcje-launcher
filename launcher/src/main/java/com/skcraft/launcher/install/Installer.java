@@ -8,6 +8,7 @@ package com.skcraft.launcher.install;
 
 import com.skcraft.concurrency.ProgressObservable;
 import com.skcraft.launcher.Launcher;
+import com.skcraft.launcher.LauncherException;
 import com.skcraft.launcher.util.SharedLocale;
 import lombok.Getter;
 import lombok.NonNull;
@@ -30,8 +31,10 @@ public class Installer implements ProgressObservable {
 
     private TaskQueue mainQueue = new TaskQueue();
     private TaskQueue lateQueue = new TaskQueue();
+    private TaskQueue lastQueue = new TaskQueue();
 
     private transient TaskQueue activeQueue;
+    private volatile boolean changed = false;
 
     public Installer(@NonNull File tempDir) {
         this.tempDir = tempDir;
@@ -46,7 +49,15 @@ public class Installer implements ProgressObservable {
         lateQueue.queue(runnable);
     }
 
-    public void download() throws IOException, InterruptedException {
+    /**
+     * Queue a change to the instance itself. These run after everything else has
+     * worked, because until then the installed version can still be played.
+     */
+    public synchronized void queueLast(@NonNull InstallTask runnable) {
+        lastQueue.queue(runnable);
+    }
+
+    public void download() throws IOException, InterruptedException, LauncherException {
         downloader.execute();
     }
 
@@ -56,9 +67,30 @@ public class Installer implements ProgressObservable {
         activeQueue = null;
     }
 
+    /**
+     * Check whether a loader step or a change to the instance has been started, which means
+     * that the installed version may not work any more.
+     */
+    public boolean isChanged() {
+        return changed;
+    }
+
+    /**
+     * Note that the installed version may not work from here on.
+     */
+    public void setChanged() {
+        changed = true;
+    }
+
     public synchronized void executeLate(Launcher launcher) throws Exception {
         activeQueue = lateQueue;
         lateQueue.execute(launcher);
+        activeQueue = null;
+    }
+
+    public synchronized void executeLast(Launcher launcher) throws Exception {
+        activeQueue = lastQueue;
+        lastQueue.execute(launcher);
         activeQueue = null;
     }
 

@@ -53,9 +53,16 @@ public class InstanceTasks {
         return future;
     }
 
-    public ObservableFuture<InstanceList> reloadInstances(Window window) {
+    /**
+     * Reload the list without any window. The caller decides what the player gets to see.
+     */
+    public ObservableFuture<InstanceList> loadInstances() {
         InstanceList.Enumerator loader = launcher.getInstances().createEnumerator();
-        ObservableFuture<InstanceList> future = new ObservableFuture<InstanceList>(launcher.getExecutor().submit(loader), loader);
+        return new ObservableFuture<InstanceList>(launcher.getExecutor().submit(loader), loader);
+    }
+
+    public ObservableFuture<InstanceList> reloadInstances(Window window) {
+        ObservableFuture<InstanceList> future = loadInstances();
 
         ProgressDialog.showProgress(window, future, SharedLocale.tr("launcher.checkingTitle"), SharedLocale.tr("launcher.checkingStatus"));
         SwingHelper.addErrorDialogCallback(window, future);

@@ -11,7 +11,6 @@ import lombok.NonNull;
 import lombok.extern.java.Log;
 
 import java.io.File;
-import java.io.IOException;
 import java.util.logging.Level;
 
 import static com.skcraft.launcher.util.SharedLocale.tr;
@@ -30,11 +29,9 @@ public class InstallLogFileMover implements InstallTask {
     }
 
     @Override
-    public void execute(Launcher launcher) throws IOException {
+    public void execute(Launcher launcher) throws Exception {
         InstallLogFileMover.log.log(Level.INFO, "Installing to {0} (from {1})...", new Object[]{to.getAbsoluteFile(), from.getName()});
-        to.getParentFile().mkdirs();
-        to.delete();
-        from.renameTo(to);
+        FileMover.move(from, to);
         installLog.add(to, to);
     }
 

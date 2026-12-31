@@ -163,6 +163,14 @@ public class Instance implements Comparable<Instance> {
 
     @Override
     public int compareTo(Instance o) {
+        // MCJE 4.8.5: the listing priority from packages.json wins outright, so the
+        // flagship pack tops the list and gets default selection for every player,
+        // installed or not, played or not. The Enumerator copies priority onto local
+        // instances on every refresh; packs absent from the listing default to 0.
+        // Ties fall through to the original rules (installed first, then recency).
+        if (priority != o.priority) {
+            return priority > o.priority ? -1 : 1;
+        }
         if (isLocal() && !o.isLocal()) {
             return -1;
         } else if (!isLocal() && o.isLocal()) {

@@ -13,13 +13,16 @@ import com.skcraft.launcher.auth.microsoft.model.TokenResponse;
 import com.skcraft.launcher.auth.microsoft.model.XboxAuthorization;
 import com.skcraft.launcher.auth.skin.MinecraftSkinService;
 import com.skcraft.launcher.util.HttpRequest;
+import com.skcraft.launcher.util.SharedLocale;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
 
 import java.io.IOException;
+import java.net.URI;
 import java.net.URL;
 import java.util.Collections;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.function.Consumer;
 
 import static com.skcraft.launcher.util.HttpRequest.url;
@@ -33,46 +36,66 @@ public class MicrosoftLoginService implements LoginService {
 	/**
 	 * Trigger a full login sequence with the Microsoft authenticator.
 	 *
+	 * @param openPage Opens the given login page in a browser.
 	 * @param oauthDone Callback called when OAuth is complete and automatic login is about to begin.
 	 * @return Valid {@link Session} instance representing the logged-in player.
 	 * @throws IOException if any I/O error occurs.
 	 * @throws InterruptedException if the current thread is interrupted
 	 * @throws AuthenticationException if authentication fails in any way, this is thrown with a human-useful message.
 	 */
-	public Session login(Receiver oauthDone) throws IOException, InterruptedException, AuthenticationException {
+	public Session login(Consumer<URI> openPage, Receiver oauthDone) throws IOException, InterruptedException, AuthenticationException {
 		MicrosoftWebAuthorizer authorizer = new MicrosoftWebAuthorizer(clientId);
-		OauthResult auth = authorizer.authorize();
+		OauthResult auth = authorizer.authorize(openPage);
 
 		if (auth.isError()) {
 			OauthResult.Error error = (OauthResult.Error) auth;
-			throw new AuthenticationException(error.getErrorMessage());
+			if (error.isCancelled()) {
+				// The page in the browser has already said so
+				throw new CancellationException(error.getErrorMessage());
+			}
+			throw new AuthenticationException(error.getErrorCode() + ": " + error.getErrorMessage(),
+					SharedLocale.tr("login.microsoft.refused"));
 		}
 
-		TokenResponse response = exchangeToken(form -> {
-			form.add("grant_type", "authorization_code");
-			form.add("redirect_uri", authorizer.getRedirectUri());
-			form.add("code", ((OauthResult.Success) auth).getAuthCode());
-		});
+		try {
+			TokenResponse response = exchangeToken(form -> {
+				form.add("grant_type", "authorization_code");
+				form.add("redirect_uri", authorizer.getRedirectUri());
+				form.add("code", ((OauthResult.Success) auth).getAuthCode());
+			});
 
-		oauthDone.tell();
-		Profile session = performLogin(response.getAccessToken(), null);
-		session.setRefreshToken(response.getRefreshToken());
+			oauthDone.tell();
+			Profile session = performLogin(response.getAccessToken(), null);
+			session.setRefreshToken(response.getRefreshToken());
 
-		return session;
+			return session;
+		} catch (IOException | RuntimeException e) {
+			throw new LoginUnavailableException(e);
+		}
 	}
 
 	@Override
 	public Session restore(SavedSession savedSession)
 			throws IOException, InterruptedException, AuthenticationException {
-		TokenResponse response = exchangeToken(form -> {
-			form.add("grant_type", "refresh_token");
-			form.add("refresh_token", savedSession.getRefreshToken());
-		});
+		String refreshToken = savedSession.getRefreshToken();
+		if (refreshToken == null) {
+			throw new AuthenticationException("No refresh token", SharedLocale.tr("login.microsoft.refused"), true);
+		}
 
-		Profile session = performLogin(response.getAccessToken(), savedSession);
-		session.setRefreshToken(response.getRefreshToken());
+		try {
+			TokenResponse response = exchangeToken(form -> {
+				form.add("grant_type", "refresh_token");
+				form.add("refresh_token", refreshToken);
+			});
 
-		return session;
+			Profile session = performLogin(response.getAccessToken(), savedSession);
+			// The old one stays valid if there is no new one
+			session.setRefreshToken(response.getRefreshToken() != null ? response.getRefreshToken() : refreshToken);
+
+			return session;
+		} catch (IOException | RuntimeException e) {
+			throw new LoginUnavailableException(e);
+		}
 	}
 
 	private TokenResponse exchangeToken(Consumer<HttpRequest.Form> formConsumer)
@@ -85,9 +108,11 @@ public class MicrosoftLoginService implements LoginService {
 				.bodyForm(form)
 				.execute()
 				.expectResponseCodeOr(200, (req) -> {
+					LoginUnavailableException.checkOutage(req);
 					TokenError error = req.returnContent().asJson(TokenError.class);
 
-					return new AuthenticationException(error.errorDescription, true);
+					return new AuthenticationException(error.error + ": " + error.errorDescription,
+							SharedLocale.tr("login.microsoft.refused"), true);
 				})
 				.returnContent()
 				.asJson(TokenResponse.class);

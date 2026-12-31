@@ -11,18 +11,18 @@ import lombok.Getter;
 import lombok.extern.java.Log;
 
 import javax.swing.*;
-import javax.swing.filechooser.FileSystemView;
 import java.io.File;
 import java.io.FileFilter;
 import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.util.*;
+import java.util.concurrent.Callable;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 
 import static com.skcraft.launcher.bootstrap.SharedLocale.tr;
@@ -97,22 +97,26 @@ public class Bootstrap {
         if (!binaries.isEmpty()) {
             launchExisting(binaries, true);
         } else {
-            launchInitial();
+            launchInitial(binaries);
         }
     }
 
-    public void launchInitial() throws Exception {
+    /**
+     * Download the published launcher and start it.
+     *
+     * @param existing what is there already, to be started when the download fails
+     */
+    public void launchInitial(List<LauncherBinary> existing) throws Exception {
         Bootstrap.log.info("Downloading the launcher...");
-        Thread thread = new Thread(new Downloader(this));
+        Thread thread = new Thread(new Downloader(this, existing));
         thread.start();
     }
 
     public void launchExisting(List<LauncherBinary> binaries, boolean redownload) throws Exception {
-        Collections.sort(binaries);
         LauncherBinary working = null;
         Class<?> clazz = null;
 
-        for (LauncherBinary binary : binaries) {
+        for (LauncherBinary binary : LauncherBinary.inStartOrder(binaries)) {
             File testFile = binary.getPath();
             try {
                 testFile = binary.getExecutableJar();
@@ -127,24 +131,59 @@ public class Bootstrap {
         }
 
         if (working != null) {
-            for (LauncherBinary binary : binaries) {
-                if (working != binary) {
-                    log.info("Removing " + binary.getPath() + "...");
-                    binary.remove();
+            if (redownload && working.hasFailed() && isOtherVersionPublished(binaries)) {
+                launchInitial(Collections.singletonList(working));
+                return;
+            }
+
+            // The older ones are the way back until this one has shown its window
+            if (working.hasOpened()) {
+                for (LauncherBinary binary : binaries) {
+                    if (binary.getTime() < working.getTime()) {
+                        log.info("Removing " + binary.getPath() + "...");
+                        binary.remove();
+                    }
                 }
             }
 
-            execute(clazz);
+            execute(clazz, working);
         } else {
             if (redownload) {
-                launchInitial();
+                launchInitial(Collections.<LauncherBinary>emptyList());
             } else {
                 throw new IOException("Failed to find launchable .jar");
             }
         }
     }
 
-    public void execute(Class<?> clazz) throws InvocationTargetException, IllegalAccessException, NoSuchMethodException {
+    /**
+     * Whether the download address certainly has a launcher that is not among the given ones. Without an answer in a
+     * few seconds the answer is no, because the player waits without a window.
+     */
+    private boolean isOtherVersionPublished(final List<LauncherBinary> binaries) {
+        FutureTask<Boolean> check = new FutureTask<Boolean>(new Callable<Boolean>() {
+            @Override
+            public Boolean call() throws Exception {
+                return LatestVersion.fetch(getLatestUrl(), true).isOtherThan(binaries);
+            }
+        });
+        Thread thread = new Thread(check, "Published version check");
+        thread.setDaemon(true);
+        thread.start();
+
+        try {
+            return check.get(8, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            log.log(Level.WARNING, "Failed to find out which launcher is published", e);
+            return false;
+        }
+    }
+
+    public URL getLatestUrl() {
+        return HttpRequest.url(getProperties().getProperty("latestUrl"));
+    }
+
+    public void execute(Class<?> clazz, final LauncherBinary binary) throws InvocationTargetException, IllegalAccessException, NoSuchMethodException {
         Method method = clazz.getDeclaredMethod("main", String[].class);
         String[] launcherArgs;
 
@@ -169,28 +208,49 @@ public class Bootstrap {
 
         log.info("Launching with arguments " + Arrays.toString(args));
 
-        // Copy bundled JRE to launcher data directory if not already there
-        try {
-            File bootstrapJar = new File(Bootstrap.class.getProtectionDomain()
-                    .getCodeSource().getLocation().toURI());
-            File installDir = bootstrapJar.getParentFile();
-            if (installDir != null) {
-                System.setProperty("skcraft.launcher.installDir", installDir.getAbsolutePath());
-                log.info("Install directory: " + installDir.getAbsolutePath());
+        final File installDir = getInstallDir();
+        if (installDir != null) {
+            System.setProperty("skcraft.launcher.installDir", installDir.getAbsolutePath());
+            log.info("Install directory: " + installDir.getAbsolutePath());
+        }
 
-                File bundledJre = new File(installDir, "jre");
-                File targetJre = new File(baseDir, "jre");
-                if (bundledJre.isDirectory() && !targetJre.isDirectory()) {
-                    log.info("Copying bundled JRE to " + targetJre.getAbsolutePath());
-                    copyDirectory(bundledJre, targetJre);
-                    log.info("Bundled JRE copied successfully");
+        binary.countStart();
+        method.invoke(null, new Object[] { args });
+
+        new WindowWatch(new Runnable() {
+            @Override
+            public void run() {
+                log.info("The launcher window is open");
+                binary.markOpened();
+                // Only now, because the copy takes a while and the launcher finds the Java of the installation first
+                if (installDir != null) {
+                    copyBundledJava(installDir);
                 }
             }
+        }).start();
+    }
+
+    private static File getInstallDir() {
+        try {
+            return new File(Bootstrap.class.getProtectionDomain()
+                    .getCodeSource().getLocation().toURI()).getParentFile();
+        } catch (Exception e) {
+            log.log(Level.WARNING, "Failed to find the install directory", e);
+            return null;
+        }
+    }
+
+    private void copyBundledJava(File installDir) {
+        String localAppData = System.getenv("LOCALAPPDATA");
+        if (localAppData == null || !new File(localAppData).equals(baseDir.getParentFile())) {
+            return; // The launcher looks for the copy only there, and OneDrive would upload one in Documents
+        }
+
+        try {
+            BundledJava.copy(new File(installDir, "jre"), new File(baseDir, "jre"));
         } catch (Exception e) {
             log.log(Level.WARNING, "Failed to set up bundled JRE", e);
         }
-
-        method.invoke(null, new Object[] { args });
     }
 
     public Class<?> load(File jarFile) throws MalformedURLException, ClassNotFoundException {
@@ -207,22 +267,17 @@ public class Bootstrap {
         }
     }
 
-    private static File getFileChooseDefaultDir() {
-        JFileChooser chooser = new JFileChooser();
-        FileSystemView fsv = chooser.getFileSystemView();
-        return fsv.getDefaultDirectory();
-    }
-
     private File getUserLauncherDir() {
         String osName = System.getProperty("os.name").toLowerCase();
         if (osName.contains("win")) {
+            String folderName = getProperties().getProperty("homeFolderWindows");
             // Use LOCALAPPDATA to avoid OneDrive-redirected Documents folder
             String localAppData = System.getenv("LOCALAPPDATA");
             if (localAppData != null && !localAppData.isEmpty()) {
-                return new File(localAppData, getProperties().getProperty("homeFolderWindows"));
+                return DataFolder.choose(new File(localAppData, folderName), folderName);
             }
             // Fallback to Documents if LOCALAPPDATA is not available
-            return new File(getFileChooseDefaultDir(), getProperties().getProperty("homeFolderWindows"));
+            return new File(Documents.find(), folderName);
         }
 
         File dotFolder = new File(System.getProperty("user.home"), getProperties().getProperty("homeFolder"));
@@ -238,22 +293,6 @@ public class Bootstrap {
         }
 
         return dotFolder;
-    }
-
-    private static void copyDirectory(File source, File target) throws IOException {
-        target.mkdirs();
-        File[] files = source.listFiles();
-        if (files == null) {
-            throw new IOException("Failed to list directory: " + source.getAbsolutePath());
-        }
-        for (File file : files) {
-            File dest = new File(target, file.getName());
-            if (file.isDirectory()) {
-                copyDirectory(file, dest);
-            } else {
-                Files.copy(file.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING);
-            }
-        }
     }
 
     private static boolean isPortableMode() {

@@ -19,10 +19,14 @@ public class MinecraftSkinService {
 
 	public static byte[] fetchSkinHead(McProfileResponse profile) throws InterruptedException {
 		try {
-			byte[] skin = downloadSkin(profile.getActiveSkin().getUrl());
+			McProfileResponse.Skin activeSkin = profile.getActiveSkin();
+			if (activeSkin == null) {
+				return null;
+			}
 
-			return SkinProcessor.renderHead(skin);
-		} catch (IOException e) {
+			return SkinProcessor.renderHead(downloadSkin(activeSkin.getUrl()));
+		} catch (IOException | RuntimeException e) {
+			// The picture must never stop the login
 			log.log(Level.WARNING, "Failed to download or process skin.", e);
 			return null;
 		}

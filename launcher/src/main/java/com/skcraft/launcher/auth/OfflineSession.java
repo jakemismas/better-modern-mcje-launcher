@@ -23,18 +23,28 @@ public class OfflineSession implements Session {
     @Getter
     private final String name;
 
+    @Getter
+    private final String uuid;
+
     /**
      * Create a new offline session using the given player name.
      *
      * @param name the player name
      */
     public OfflineSession(@NonNull String name) {
-        this.name = name;
+        this(name, (new UUID(0, 0)).toString());
     }
 
-    @Override
-    public String getUuid() {
-        return (new UUID(0, 0)).toString();
+    /**
+     * Create a new offline session for a player who has logged in before. Worlds store
+     * inventories and claims under the ID, so it has to be the one of the account.
+     *
+     * @param name the player name
+     * @param uuid the ID of the account
+     */
+    public OfflineSession(@NonNull String name, @NonNull String uuid) {
+        this.name = name;
+        this.uuid = uuid;
     }
 
     @Override

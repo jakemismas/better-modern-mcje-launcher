@@ -17,6 +17,14 @@ public class UpdateCache {
 
     private Map<String, String> cache = new HashMap<String, String>();
 
+    /**
+     * Note which version of a file is installed. A file that differs from it later on has been
+     * changed by the player.
+     */
+    public synchronized void put(@NonNull String key, @NonNull String version) {
+        cache.put(key, version);
+    }
+
     public synchronized boolean mark(@NonNull String key, @NonNull String version) {
         String current = cache.get(key);
         if (current != null && version.equals(current)) {

@@ -18,4 +18,11 @@ public interface Downloader extends ProgressObservable {
     File download(List<URL> urls, String key, long size, String name);
 
     File download(URL url, String key, long size, String name);
+
+    /**
+     * Download a file with a known fingerprint. A file with other contents is never handed out.
+     *
+     * @param hash the SHA-1 of the file, or null if it is not known
+     */
+    File download(List<URL> urls, String key, long size, String name, String hash);
 }

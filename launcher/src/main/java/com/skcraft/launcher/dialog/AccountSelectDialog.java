@@ -7,6 +7,7 @@ import com.skcraft.concurrency.ObservableFuture;
 import com.skcraft.concurrency.ProgressObservable;
 import com.skcraft.concurrency.SettableProgress;
 import com.skcraft.launcher.Launcher;
+import com.skcraft.launcher.LauncherUtils;
 import com.skcraft.launcher.auth.*;
 import com.skcraft.launcher.persistence.Persistence;
 import com.skcraft.launcher.swing.LinedBoxPanel;
@@ -14,16 +15,25 @@ import com.skcraft.launcher.swing.SwingHelper;
 import com.skcraft.launcher.util.SharedLocale;
 import com.skcraft.launcher.util.SwingExecutor;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.java.Log;
 
 import javax.swing.*;
 import java.awt.*;
+import java.io.IOException;
+import java.net.URI;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Level;
 
+import static com.google.common.util.concurrent.MoreExecutors.sameThreadExecutor;
+
+@Log
 public class AccountSelectDialog extends JDialog {
 	private final JList<SavedSession> accountList;
 	private final JButton loginButton = new JButton(SharedLocale.tr("accounts.play"));
 	private final JButton cancelButton = new JButton(SharedLocale.tr("button.cancel"));
-	private final JButton addMojangButton = new JButton(SharedLocale.tr("accounts.addMojang"));
 	private final JButton addMicrosoftButton = new JButton(SharedLocale.tr("accounts.addMicrosoft"));
 	private final JButton removeSelected = new JButton(SharedLocale.tr("accounts.removeSelected"));
 	private final JButton offlineButton = new JButton(SharedLocale.tr("login.playOffline"));
@@ -73,10 +83,8 @@ public class AccountSelectDialog extends JDialog {
 
 		//Login Buttons
 		JPanel loginButtonsRow = new JPanel(new BorderLayout(0, 5));
-		addMojangButton.setAlignmentX(CENTER_ALIGNMENT);
 		addMicrosoftButton.setAlignmentX(CENTER_ALIGNMENT);
 		removeSelected.setAlignmentX(CENTER_ALIGNMENT);
-		loginButtonsRow.add(addMojangButton, BorderLayout.NORTH);
 		loginButtonsRow.add(addMicrosoftButton, BorderLayout.CENTER);
 		loginButtonsRow.add(removeSelected, BorderLayout.SOUTH);
 		loginButtonsRow.setBorder(BorderFactory.createEmptyBorder(0, 10, 0, 0));
@@ -93,15 +101,6 @@ public class AccountSelectDialog extends JDialog {
 		loginButton.addActionListener(ev -> attemptExistingLogin(accountList.getSelectedValue()));
 		cancelButton.addActionListener(ev -> dispose());
 
-		addMojangButton.addActionListener(ev -> {
-			Session newSession = LoginDialog.showLoginRequest(this, launcher);
-
-			if (newSession != null) {
-				launcher.getAccounts().update(newSession.toSavedSession());
-				setResult(newSession);
-			}
-		});
-
 		addMicrosoftButton.addActionListener(ev -> attemptMicrosoftLogin(SharedLocale.tr("login.microsoft.seeBrowser")));
 
 		offlineButton.addActionListener(ev ->
@@ -114,6 +113,7 @@ public class AccountSelectDialog extends JDialog {
 
 				if (confirmed) {
 					launcher.getAccounts().remove(accountList.getSelectedValue());
+					accountList.setSelectedIndex(0);
 				}
 			}
 		});
@@ -128,6 +128,12 @@ public class AccountSelectDialog extends JDialog {
 	}
 
 	public static Session showAccountRequest(Window owner, Launcher launcher) {
+		// A second launcher may have added an account that must not get lost when this one saves
+		AccountList saved = Persistence.readAgain(launcher.getAccounts());
+		if (saved != null) {
+			launcher.getAccounts().setAccounts(saved.getAccounts());
+		}
+
 		AccountSelectDialog dialog = new AccountSelectDialog(owner, launcher);
 		dialog.setVisible(true);
 
@@ -147,26 +153,83 @@ public class AccountSelectDialog extends JDialog {
 
 	private void attemptMicrosoftLogin(String status) {
 		SettableProgress progress = new SettableProgress(status, -1);
+		AtomicReference<URI> loginPage = new AtomicReference<>();
 
+		JButton openPageButton = new JButton(SharedLocale.tr("login.microsoft.openPage"));
+		openPageButton.addActionListener(ev -> openLoginPage(loginPage.get(), progress, status));
+		JButton copyLinkButton = new JButton(SharedLocale.tr("login.microsoft.copyLink"));
+		copyLinkButton.addActionListener(ev -> {
+			SwingHelper.setClipboard(loginPage.get().toString());
+			progress.set(SharedLocale.tr("login.microsoft.linkCopied"), -1);
+		});
+		JButton[] pageButtons = {openPageButton, copyLinkButton};
+		for (JButton button : pageButtons) {
+			button.setEnabled(false);
+		}
+
+		AtomicBoolean cancelled = new AtomicBoolean();
 		ListenableFuture<?> future = launcher.getExecutor().submit(() -> {
-			Session newSession = launcher.getMicrosoftLogin().login(() ->
-					progress.set(SharedLocale.tr("login.loggingInStatus"), -1));
+			Session newSession = launcher.getMicrosoftLogin().login(page -> {
+				loginPage.set(page);
+				openLoginPage(page, progress, status);
+				SwingUtilities.invokeLater(() -> {
+					for (JButton button : pageButtons) {
+						button.setEnabled(true);
+					}
+				});
+			}, () -> {
+				progress.set(SharedLocale.tr("login.loggingInStatus"), -1);
+				SwingUtilities.invokeLater(() -> {
+					for (JButton button : pageButtons) {
+						button.setVisible(false);
+					}
+				});
+			});
 
-			if (newSession != null) {
-				launcher.getAccounts().update(newSession.toSavedSession());
-				setResult(newSession);
+			// Cancel does not end a request that is waiting for an answer, and some of them swallow it
+			LauncherUtils.checkInterrupted();
+			if (cancelled.get()) {
+				throw new CancellationException();
 			}
+
+			launcher.getAccounts().update(newSession.toSavedSession());
+			setResult(newSession);
 
 			return null;
 		});
+		future.addListener(() -> cancelled.set(future.isCancelled()), sameThreadExecutor());
 
 		ProgressDialog.showProgress(this, future, progress,
-				SharedLocale.tr("login.loggingInTitle"), status);
+				SharedLocale.tr("login.loggingInTitle"), status, pageButtons);
 		SwingHelper.addErrorDialogCallback(this, future);
 	}
 
+	/**
+	 * A browser that does not start is no reason to give up, the player can still use the link
+	 */
+	private static void openLoginPage(URI page, SettableProgress progress, String status) {
+		try {
+			SwingHelper.openURL(page);
+			progress.set(status, -1);
+		} catch (IOException | RuntimeException e) {
+			log.log(Level.WARNING, "Failed to open the login page", e);
+			progress.set(SharedLocale.tr("login.microsoft.browserFailed"), -1);
+		}
+	}
+
 	private void attemptExistingLogin(SavedSession session) {
-		if (session == null) return;
+		if (session == null) {
+			if (launcher.getAccounts().getSize() == 0) {
+				attemptMicrosoftLogin(SharedLocale.tr("login.microsoft.seeBrowser"));
+			}
+			return;
+		}
+
+		if (session.getType() != UserType.MICROSOFT) {
+			// Mojang accounts ended in 2023, only the Microsoft account they were moved to can log in
+			attemptMicrosoftLogin(SharedLocale.tr("login.mojangEnded"));
+			return;
+		}
 
 		LoginService loginService = launcher.getLoginService(session.getType());
 		RestoreSessionCallable callable = new RestoreSessionCallable(loginService, session);
@@ -180,11 +243,18 @@ public class AccountSelectDialog extends JDialog {
 
 			@Override
 			public void onFailure(Throwable t) {
+				if (t instanceof CancellationException) {
+					return;
+				}
+
 				if (t instanceof AuthenticationException && ((AuthenticationException) t).isInvalidatedSession()) {
 					// Just need to log in again
-					relogin(session, t.getLocalizedMessage());
+					log.log(Level.INFO, "The saved login is not accepted any more", t);
+					attemptMicrosoftLogin(SharedLocale.tr("login.expired"));
+				} else if (t instanceof LoginUnavailableException && session.getUsername() != null) {
+					offerOffline(session, t);
 				} else {
-					SwingHelper.showErrorDialog(AccountSelectDialog.this, t.getLocalizedMessage(), SharedLocale.tr("errorTitle"), t);
+					SwingHelper.showErrorDialog(AccountSelectDialog.this, t);
 				}
 			}
 		}, SwingExecutor.INSTANCE);
@@ -194,18 +264,13 @@ public class AccountSelectDialog extends JDialog {
 	}
 
 	/**
-	 * Re-login to an expired session
+	 * Let a player who has logged in before play alone while the login does not work
 	 */
-	private void relogin(SavedSession session, String message) {
-		if (session.getType() == UserType.MICROSOFT) {
-			this.attemptMicrosoftLogin(message);
-		} else {
-			LoginDialog.ReloginDetails details = new LoginDialog.ReloginDetails(session.getUsername(),
-					SharedLocale.tr("login.relogin", message));
-			Session newSession = LoginDialog.showLoginRequest(AccountSelectDialog.this, launcher, details);
+	private void offerOffline(SavedSession session, Throwable t) {
+		String message = t.getLocalizedMessage() + " " + SharedLocale.tr("login.offerOffline", session.getUsername());
 
-			launcher.getAccounts().update(newSession.toSavedSession());
-			setResult(newSession);
+		if (SwingHelper.showErrorDialogWithOption(this, message, t, SharedLocale.tr("login.playOffline"))) {
+			setResult(new OfflineSession(session.getUsername(), session.getUuid()));
 		}
 	}
 

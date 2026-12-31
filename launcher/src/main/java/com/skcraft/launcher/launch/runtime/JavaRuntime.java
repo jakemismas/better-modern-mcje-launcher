@@ -14,6 +14,7 @@ public class JavaRuntime implements Comparable<JavaRuntime> {
 	private final String version;
 	private final boolean is64Bit;
 	private boolean isMinecraftBundled = false; // Used only in list sorting & not serialized.
+	private String arch; // As named by the runtime itself, null if unknown. Not serialized.
 
 	@JsonValue
 	public File getDir() {
@@ -31,12 +32,17 @@ public class JavaRuntime implements Comparable<JavaRuntime> {
 			return 0; // uhh make this an error?
 		}
 
-		String[] parts = version.split("\\.");
+		// Early builds call themselves "21-ea" or "21+35"
+		String[] parts = version.split("[^0-9]+");
 
-		if (parts[0].equals("1") && parts.length > 1) {
-			return Integer.parseInt(parts[1]);
-		} else {
-			return Integer.parseInt(parts[0]);
+		try {
+			if (parts[0].equals("1") && parts.length > 1) {
+				return Integer.parseInt(parts[1]);
+			} else {
+				return Integer.parseInt(parts[0]);
+			}
+		} catch (NumberFormatException | ArrayIndexOutOfBoundsException e) {
+			return 0;
 		}
 	}
 

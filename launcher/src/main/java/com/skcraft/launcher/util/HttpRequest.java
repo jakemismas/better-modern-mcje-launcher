@@ -6,8 +6,12 @@
 
 package com.skcraft.launcher.util;
 
+import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.hash.Hasher;
+import com.google.common.hash.Hashing;
 import com.skcraft.concurrency.ProgressObservable;
 import lombok.Data;
 import lombok.Getter;
@@ -22,6 +26,7 @@ import java.net.MalformedURLException;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.util.*;
+import java.util.logging.Level;
 
 import static com.skcraft.launcher.LauncherUtils.checkInterrupted;
 import static org.apache.commons.io.IOUtils.closeQuietly;
@@ -33,10 +38,14 @@ import static org.apache.commons.io.IOUtils.closeQuietly;
 @Log
 public class HttpRequest implements Closeable, ProgressObservable {
 
-    private static final int READ_TIMEOUT = 1000 * 60 * 10;
+    private static final int CONNECT_TIMEOUT = 1000 * 15;
+    private static final int READ_TIMEOUT = 1000 * 30;
+    private static final int REPEAT_PAUSE = 1000;
     private static final int READ_BUFFER_SIZE = 1024 * 8;
 
-    private final ObjectMapper mapper = new ObjectMapper();
+    // Without the source, because the text of an error must not show the keys of a login
+    private final ObjectMapper mapper = new ObjectMapper(
+            new JsonFactory().disable(JsonParser.Feature.INCLUDE_SOURCE_IN_LOCATION));
     private final Map<String, String> headers = new HashMap<String, String>();
     private String method;
     @Getter
@@ -44,12 +53,18 @@ public class HttpRequest implements Closeable, ProgressObservable {
     private String contentType;
     private byte[] body;
     private HttpURLConnection conn;
+    private volatile HttpURLConnection openConn;
+    private volatile boolean aborted;
     private InputStream inputStream;
     private int redirectCount;
 
     private PartialDownloadInfo resumeInfo = null;
     private long contentLength = -1;
-    private long readBytes = 0;
+    private volatile long readBytes = 0;
+    private int responseCode = -1;
+    private boolean acceptsRanges;
+    private boolean repeatable = true;
+    private String savedHash;
 
     /**
      * Create a new HTTP request.
@@ -115,7 +130,22 @@ public class HttpRequest implements Closeable, ProgressObservable {
                 throw new IllegalArgumentException("Connection already executed");
             }
 
-            conn = this.runRequest(url);
+            try {
+                conn = this.runRequest(url);
+            } catch (IOException e) {
+                if (!isRepeatable()) {
+                    throw e;
+                }
+
+                log.log(Level.WARNING, "No answer from " + url + ", trying once more", e);
+                pause();
+                redirectCount = 0;
+                conn = this.runRequest(url);
+            }
+
+            // Asking a closed connection would send the request again
+            responseCode = conn.getResponseCode();
+            acceptsRanges = "bytes".equals(conn.getHeaderField("Accept-Ranges"));
 
             inputStream = isSuccessCode() ? conn.getInputStream() : conn.getErrorStream();
 
@@ -129,12 +159,45 @@ public class HttpRequest implements Closeable, ProgressObservable {
         return this;
     }
 
+    /**
+     * Only plain downloads are sent a second time, never anything that belongs to a login.
+     */
+    private boolean isRepeatable() {
+        return repeatable && !aborted && "GET".equals(method) && body == null && headers.isEmpty();
+    }
+
+    private static void pause() throws IOException {
+        try {
+            Thread.sleep(REPEAT_PAUSE);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new InterruptedIOException();
+        }
+    }
+
+    /**
+     * Set whether a download that gets no answer is asked for a second time. Turn it off
+     * if the caller has its own way to try again.
+     *
+     * @param repeatable true to repeat, which is the default
+     * @return this object
+     */
+    public HttpRequest setRepeatable(boolean repeatable) {
+        this.repeatable = repeatable;
+        return this;
+    }
+
     private HttpURLConnection runRequest(URL url) throws IOException {
         if (redirectCount > 20) {
             throw new IOException("Too many redirects!");
         }
 
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        openConn = conn;
+        if (aborted) {
+            throw new IOException("Cancelled");
+        }
+
         conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Java) SKMCLauncher");
         conn.setInstanceFollowRedirects(false);
 
@@ -155,6 +218,7 @@ public class HttpRequest implements Closeable, ProgressObservable {
         conn.setRequestMethod(method);
         conn.setUseCaches(false);
         conn.setDoOutput(true);
+        conn.setConnectTimeout(CONNECT_TIMEOUT);
         conn.setReadTimeout(READ_TIMEOUT);
 
         conn.connect();
@@ -265,7 +329,7 @@ public class HttpRequest implements Closeable, ProgressObservable {
             throw new IllegalArgumentException("No connection has been made");
         }
 
-        return conn.getResponseCode();
+        return responseCode;
     }
 
     /**
@@ -330,18 +394,24 @@ public class HttpRequest implements Closeable, ProgressObservable {
      * @throws InterruptedException on interruption
      */
     public HttpRequest saveContent(File file) throws IOException, InterruptedException {
-        FileOutputStream fos = null;
-        BufferedOutputStream bos = null;
-        boolean shouldAppend = resumeInfo != null && getResponseCode() == 206;
+        boolean shouldAppend = isResumed();
 
-        try {
-            fos = new FileOutputStream(file, shouldAppend);
-            bos = new BufferedOutputStream(fos);
+        if (shouldAppend) {
+            String range = conn.getHeaderField("Content-Range");
+            if (range != null && !range.startsWith("bytes " + file.length() + "-")) {
+                close();
+                throw new IOException("Asked for the rest from " + file.length() + " on, but got " + range);
+            }
+        }
 
-            saveContent(bos);
-        } finally {
-            closeQuietly(bos);
-            closeQuietly(fos);
+        // Not closed quietly: on a full disk a small file only fails when it is closed
+        FileSink sink = new FileSink(file, shouldAppend);
+        try (OutputStream out = sink) {
+            saveContent(out);
+        }
+
+        if (!shouldAppend) {
+            savedHash = sink.hasher.hash().toString();
         }
 
         return this;
@@ -396,8 +466,11 @@ public class HttpRequest implements Closeable, ProgressObservable {
             return Optional.empty();
         }
 
-        if ("bytes".equals(conn.getHeaderField("Accept-Ranges"))) {
-            return Optional.of(new PartialDownloadInfo(contentLength, readBytes));
+        // Mojang does not repeat the header when it answers with a part of the file
+        if (acceptsRanges || isResumed()) {
+            long before = getResumedBytes();
+            return Optional.of(new PartialDownloadInfo(
+                    contentLength >= 0 ? before + contentLength : -1, before + readBytes));
         }
 
         return Optional.empty();
@@ -409,14 +482,41 @@ public class HttpRequest implements Closeable, ProgressObservable {
         return this;
     }
 
+    /**
+     * Get the SHA-1 of the file that has been saved, which spares reading it again.
+     *
+     * @return the hash, or null if only the rest of a file has been loaded
+     */
+    public String getSavedHash() {
+        return savedHash;
+    }
+
+    /**
+     * Get the number of bytes that have arrived so far.
+     *
+     * @return the number of bytes
+     */
+    public long getReadBytes() {
+        return readBytes;
+    }
+
     public boolean isResumedRequest() {
         return resumeInfo != null;
     }
 
+    private boolean isResumed() {
+        return resumeInfo != null && responseCode == HttpURLConnection.HTTP_PARTIAL;
+    }
+
+    private long getResumedBytes() {
+        return isResumed() ? resumeInfo.currentLength : 0;
+    }
+
     @Override
     public double getProgress() {
-        if (contentLength >= 0) {
-            return readBytes / (double) contentLength;
+        long before = getResumedBytes();
+        if (before + contentLength > 0) {
+            return (before + readBytes) / (double) (before + contentLength);
         } else {
             return -1;
         }
@@ -429,6 +529,16 @@ public class HttpRequest implements Closeable, ProgressObservable {
 
     @Override
     public void close() throws IOException {
+        if (conn != null) conn.disconnect();
+    }
+
+    /**
+     * End this request from another thread. Interrupting the thread that runs it is not
+     * enough, because it does not notice that while it waits for the server.
+     */
+    public void abort() {
+        aborted = true;
+        HttpURLConnection conn = openConn;
         if (conn != null) conn.disconnect();
     }
 
@@ -641,6 +751,59 @@ public class HttpRequest implements Closeable, ProgressObservable {
             out.write(data);
 
             return this;
+        }
+    }
+
+    /**
+     * The file could not be written, which has nothing to do with the connection.
+     */
+    public static class SaveException extends IOException {
+        private SaveException(File file, IOException cause) {
+            super("Failed to write " + file + ": " + cause.getMessage(), cause);
+        }
+    }
+
+    private static class FileSink extends OutputStream {
+        private final File file;
+        private final OutputStream out;
+        private final Hasher hasher = Hashing.sha1().newHasher();
+
+        private FileSink(File file, boolean append) throws SaveException {
+            this.file = file;
+            try {
+                this.out = new BufferedOutputStream(new FileOutputStream(file, append));
+            } catch (IOException e) {
+                throw new SaveException(file, e);
+            }
+        }
+
+        @Override
+        public void write(int b) throws SaveException {
+            hasher.putByte((byte) b);
+            try {
+                out.write(b);
+            } catch (IOException e) {
+                throw new SaveException(file, e);
+            }
+        }
+
+        @Override
+        public void write(byte[] data, int offset, int length) throws SaveException {
+            hasher.putBytes(data, offset, length);
+            try {
+                out.write(data, offset, length);
+            } catch (IOException e) {
+                throw new SaveException(file, e);
+            }
+        }
+
+        @Override
+        public void close() throws SaveException {
+            try {
+                out.close();
+            } catch (IOException e) {
+                throw new SaveException(file, e);
+            }
         }
     }
 

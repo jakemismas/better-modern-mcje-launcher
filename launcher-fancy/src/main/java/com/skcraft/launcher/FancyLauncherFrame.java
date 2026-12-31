@@ -6,6 +6,8 @@
 
 package com.skcraft.launcher;
 
+import com.google.common.util.concurrent.FutureCallback;
+import com.google.common.util.concurrent.Futures;
 import com.skcraft.concurrency.ObservableFuture;
 import com.skcraft.launcher.dialog.ConfigurationDialog;
 import com.skcraft.launcher.dialog.ProgressDialog;
@@ -14,6 +16,7 @@ import com.skcraft.launcher.launch.LaunchOptions;
 import com.skcraft.launcher.launch.LaunchOptions.UpdatePolicy;
 import com.skcraft.launcher.swing.*;
 import com.skcraft.launcher.ui.*;
+import com.skcraft.launcher.update.UpdateManager;
 import com.skcraft.launcher.util.SharedLocale;
 import com.skcraft.launcher.util.SwingExecutor;
 import lombok.Getter;
@@ -21,14 +24,12 @@ import lombok.NonNull;
 import lombok.extern.java.Log;
 
 import javax.swing.*;
-import javax.swing.event.TableModelEvent;
-import javax.swing.event.TableModelListener;
 import java.awt.*;
 import java.awt.event.*;
-import java.beans.PropertyChangeEvent;
-import java.beans.PropertyChangeListener;
 import java.io.File;
 import java.lang.ref.WeakReference;
+import java.util.concurrent.CancellationException;
+import java.util.logging.Level;
 
 import static com.skcraft.launcher.util.SharedLocale.tr;
 
@@ -37,7 +38,7 @@ import static com.skcraft.launcher.util.SharedLocale.tr;
  * modpack list on the left, and centered play button.
  */
 @Log
-public class FancyLauncherFrame extends JFrame {
+public class FancyLauncherFrame extends JFrame implements UpdateManager.Activity {
 
     private static final int SIDEBAR_WIDTH_EXPANDED = 234;
     private static final int SIDEBAR_WIDTH_COLLAPSED = 92;
@@ -57,7 +58,7 @@ public class FancyLauncherFrame extends JFrame {
     private JPanel backgroundPanel;
 
     private MinecraftPlayButton launchButton;
-    private MinecraftIconButton selfUpdateButton;
+    private NoticeBar noticeBar;
     private JButton settingsButton;
 
     private JLayeredPane layeredPane;
@@ -65,6 +66,13 @@ public class FancyLauncherFrame extends JFrame {
     private Timer sidebarAnimationTimer;
     private int currentSidebarWidth = SIDEBAR_WIDTH_COLLAPSED;
     private boolean sidebarExpanded = false;
+    private int listsLoading = 0;
+    private boolean firstListDone = false;
+    private boolean launchedLately = false;
+    private boolean noConnection = false;
+    private boolean toldUpdateRequired = false;
+    private String selectedPack;
+    private boolean updatingTable = false;
 
     public FancyLauncherFrame(@NonNull Launcher launcher) {
         super(tr("launcher.title", launcher.getVersion()));
@@ -93,27 +101,45 @@ public class FancyLauncherFrame extends JFrame {
         // Enable dark title bar on Windows
         WindowsDarkTitleBar.enable(this);
 
-        SwingUtilities.invokeLater(this::loadInstances);
+        SwingUtilities.invokeLater(() -> loadInstances(true, false));
     }
 
     private void startAutoRefresh() {
         // Auto-refresh instance list every 60 seconds
         autoRefreshTimer = new Timer(60000, e -> {
-            // Silent refresh - don't show progress dialog
-            // Remember current selection before refresh
-            int selectedRow = instancesTable.getSelectedRow();
-            launcher.getInstanceTasks().reloadInstances(this).addListener(() -> {
-                instancesModel.update();
-                // Restore selection after refresh (or select first if previous selection invalid)
-                if (instancesTable.getRowCount() > 0) {
-                    int rowToSelect = (selectedRow >= 0 && selectedRow < instancesTable.getRowCount())
-                            ? selectedRow : 0;
-                    instancesTable.setRowSelectionInterval(rowToSelect, rowToSelect);
-                    instancesTable.repaint();
-                }
-            }, SwingExecutor.INSTANCE);
+            if (launcher.getUpdateManager().isRestarting() || isLoadingList() || isBusy()) {
+                return;
+            }
+            if (launchedLately) {
+                // Nothing is open, but this may be the moment between two windows of a launch. Wait one more turn.
+                launchedLately = false;
+                return;
+            }
+            loadInstances(false, false);
         });
         autoRefreshTimer.start();
+    }
+
+    /**
+     * Shows the current list and keeps the pack the player has chosen, even if it is in another row now.
+     */
+    private void updateTable() {
+        updatingTable = true;
+        try {
+            instancesModel.update();
+            int row = 0;
+            for (int i = 0; i < instancesTable.getRowCount(); i++) {
+                if (launcher.getInstances().get(i).getName().equals(selectedPack)) {
+                    row = i;
+                }
+            }
+            if (instancesTable.getRowCount() > 0) {
+                instancesTable.setRowSelectionInterval(row, row);
+                instancesTable.repaint(); // Ensure selection border is drawn
+            }
+        } finally {
+            updatingTable = false;
+        }
     }
 
     private JPanel contentPanel;
@@ -178,14 +204,10 @@ public class FancyLauncherFrame extends JFrame {
         // Double-click to launch
         instancesTable.addMouseListener(new DoubleClickToButtonAdapter(launchButton));
 
-        // Select first row when data loads
-        instancesModel.addTableModelListener(new TableModelListener() {
-            @Override
-            public void tableChanged(TableModelEvent e) {
-                if (instancesTable.getRowCount() > 0) {
-                    instancesTable.setRowSelectionInterval(0, 0);
-                    instancesTable.repaint(); // Ensure selection border is drawn
-                }
+        instancesTable.getSelectionModel().addListSelectionListener(e -> {
+            int row = instancesTable.getSelectedRow();
+            if (!updatingTable && row >= 0 && row < launcher.getInstances().size()) {
+                selectedPack = launcher.getInstances().get(row).getName();
             }
         });
 
@@ -196,6 +218,7 @@ public class FancyLauncherFrame extends JFrame {
                 int index = instancesTable.rowAtPoint(e.getPoint());
                 Instance selected = null;
                 if (index >= 0) {
+                    launcher.getInstances().discardRefresh();
                     instancesTable.setRowSelectionInterval(index, index);
                     selected = launcher.getInstances().get(index);
                 }
@@ -253,6 +276,7 @@ public class FancyLauncherFrame extends JFrame {
         if (buttonBar != null) {
             buttonBar.setBounds(0, size.height - BUTTON_BAR_HEIGHT, size.width, BUTTON_BAR_HEIGHT);
             updateButtonBarLayout();
+            updateNoticeLayout();
         }
 
         // Force repaint
@@ -266,7 +290,6 @@ public class FancyLauncherFrame extends JFrame {
         int height = buttonBar.getHeight();
         if (width <= 0 || height <= 0) return;
 
-        int centerY = (height - 40) / 2;
         int playBtnWidth = 300;
         int playBtnHeight = 70;
 
@@ -275,8 +298,91 @@ public class FancyLauncherFrame extends JFrame {
         int playY = (height - playBtnHeight) / 2;
         launchButton.setBounds(playX, playY, playBtnWidth, playBtnHeight);
 
-        // Right buttons
-        selfUpdateButton.setBounds(width - 60, centerY, 40, 40);
+    }
+
+    /**
+     * Puts the notice above the Launch button, and to the right of the pack list even when that is wide open.
+     */
+    private void updateNoticeLayout() {
+        Dimension area = controlsPanel.getSize();
+        Dimension size = noticeBar.getPreferredSize();
+        int x = Math.max((area.width - size.width) / 2, 10 + SIDEBAR_WIDTH_EXPANDED + 10);
+        noticeBar.setBounds(x, area.height - BUTTON_BAR_HEIGHT - size.height - 8,
+                Math.min(size.width, area.width - x - 10), size.height);
+        noticeBar.validate();
+    }
+
+    private void updateNotice() {
+        UpdateManager updates = launcher.getUpdateManager();
+        String text = null;
+        switch (updates.getState()) {
+            case DOWNLOADING:
+                text = tr("launcher.updateNotice.downloading", updates.getVersion(), updates.getPercent());
+                break;
+            case TESTING:
+                text = tr("launcher.updateNotice.testing", updates.getVersion());
+                break;
+            case READY:
+                text = tr("launcher.updateNotice.ready", updates.getVersion());
+                break;
+            case RESTARTING:
+                text = tr("launcher.updateNotice.restarting", updates.getVersion());
+                break;
+            case CLOSE_BY_HAND:
+                text = tr("launcher.updateNotice.closeByHand");
+                break;
+            case FAILED:
+                text = tr("launcher.updateNotice.failed");
+                break;
+        }
+        if (text == null && noConnection) {
+            text = SharedLocale.tr("launcher.noConnection");
+        }
+        noticeBar.setNotice(text, updates.getPendingUpdate());
+        updateNoticeLayout();
+        tellUpdateRequired();
+    }
+
+    /**
+     * Tells the player once that the server wants a newer launcher, unless that one is on its way already.
+     */
+    private void tellUpdateRequired() {
+        if (toldUpdateRequired || !launcher.getInstances().isUpdateRequired()
+                || launcher.getUpdateManager().isUpdating()) {
+            return;
+        }
+        toldUpdateRequired = true;
+        SwingUtilities.invokeLater(() -> SwingHelper.showErrorDialog(this,
+                SharedLocale.tr("errors.updateRequiredError"), SharedLocale.tr("errorTitle")));
+    }
+
+    @Override
+    public boolean isStarting() {
+        return !firstListDone;
+    }
+
+    @Override
+    public boolean isLoadingList() {
+        return listsLoading > 0;
+    }
+
+    @Override
+    public boolean isBusy() {
+        if (!isShowing() || launcher.isWorking()
+                || MenuSelectionManager.defaultManager().getSelectedPath().length > 0) {
+            return true;
+        }
+        for (Window window : Window.getWindows()) {
+            if (window != this && window.isShowing() && window.getType() != Window.Type.POPUP) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Override
+    public boolean hasLaunched() {
+        return launchedLately;
     }
 
     private JPanel createContentPanel() {
@@ -457,6 +563,12 @@ public class FancyLauncherFrame extends JFrame {
         buttonBar = createButtonBar();
         panel.add(buttonBar);
 
+        noticeBar = new NoticeBar(tr("launcher.updateNotice.restartButton"),
+                e -> launcher.getUpdateManager().performUpdate(this));
+        panel.add(noticeBar);
+        launcher.getUpdateManager().setActivity(this);
+        launcher.getUpdateManager().addPropertyChangeListener(e -> updateNotice());
+
         return panel;
     }
 
@@ -470,63 +582,79 @@ public class FancyLauncherFrame extends JFrame {
         };
 
         // Create buttons
-        selfUpdateButton = new MinecraftIconButton("/com/skcraft/launcher/icons/update.png",
-                SharedLocale.tr("launcher.updateLauncher"));
-
         launchButton = new MinecraftPlayButton(SharedLocale.tr("launcher.launch"));
-
-        // Self-update visibility
-        selfUpdateButton.setVisible(launcher.getUpdateManager().getPendingUpdate());
-        launcher.getUpdateManager().addPropertyChangeListener(new PropertyChangeListener() {
-            @Override
-            public void propertyChange(PropertyChangeEvent evt) {
-                if (evt.getPropertyName().equals("pendingUpdate")) {
-                    selfUpdateButton.setVisible((Boolean) evt.getNewValue());
-                }
-            }
-        });
 
         // Add buttons
         bar.add(launchButton);
-        bar.add(selfUpdateButton);
 
         // Wire up actions
-        selfUpdateButton.addActionListener(e -> {
-            launcher.getUpdateManager().performUpdate(FancyLauncherFrame.this);
-        });
-
         launchButton.addActionListener(e -> launch());
 
         return bar;
     }
 
-    private void loadInstances() {
-        ObservableFuture<InstanceList> future = launcher.getInstanceTasks().reloadInstances(this);
+    /**
+     * Loads the pack list.
+     *
+     * @param withProgress true to show a progress window
+     * @param withError true to show an error window, because the player has asked for the list
+     */
+    private void loadInstances(boolean withProgress, boolean withError) {
+        listsLoading++;
+        ObservableFuture<InstanceList> future = launcher.getInstanceTasks().loadInstances();
 
-        future.addListener(() -> {
-            instancesModel.update();
-            if (instancesTable.getRowCount() > 0) {
-                instancesTable.setRowSelectionInterval(0, 0);
-                instancesTable.repaint(); // Ensure selection border is drawn
+        Futures.addCallback(future, new FutureCallback<InstanceList>() {
+            @Override
+            public void onSuccess(InstanceList result) {
+                finish(false);
             }
-            requestFocus();
+
+            @Override
+            public void onFailure(Throwable t) {
+                log.log(Level.WARNING, "The pack list could not be loaded", t);
+                if (withError && launcher.getInstances().isUpdateRequired()) {
+                    toldUpdateRequired = true;
+                }
+                finish(!(t instanceof CancellationException) && !launcher.getInstances().isUpdateRequired());
+            }
+
+            private void finish(boolean noConnection) {
+                listsLoading--;
+                firstListDone = true;
+                FancyLauncherFrame.this.noConnection = noConnection;
+                updateTable();
+                updateNotice();
+                if (withProgress) {
+                    requestFocus();
+                }
+            }
         }, SwingExecutor.INSTANCE);
 
-        ProgressDialog.showProgress(this, future, SharedLocale.tr("launcher.checkingTitle"),
-                SharedLocale.tr("launcher.checkingStatus"));
-        SwingHelper.addErrorDialogCallback(this, future);
+        if (withProgress) {
+            ProgressDialog.showProgress(this, future, SharedLocale.tr("launcher.checkingTitle"),
+                    SharedLocale.tr("launcher.checkingStatus"));
+        }
+        if (withError) {
+            SwingHelper.addErrorDialogCallback(this, future);
+        }
     }
 
     private void showOptions() {
+        if (launcher.getUpdateManager().isRestarting()) return;
+
         ConfigurationDialog configDialog = new ConfigurationDialog(this, launcher);
         configDialog.setVisible(true);
     }
 
     private void launch() {
+        if (launcher.getUpdateManager().isRestarting()) return;
+
         int selectedRow = instancesTable.getSelectedRow();
         if (selectedRow < 0) return;
 
+        launcher.getInstances().discardRefresh();
         Instance instance = launcher.getInstances().get(selectedRow);
+        launchedLately = true;
 
         LaunchOptions options = new LaunchOptions.Builder()
                 .setInstance(instance)
@@ -538,6 +666,8 @@ public class FancyLauncherFrame extends JFrame {
     }
 
     private void popupInstanceMenu(Component component, int x, int y, final Instance selected) {
+        if (launcher.getUpdateManager().isRestarting()) return;
+
         JPopupMenu popup = new JPopupMenu();
         JMenuItem menuItem;
 
@@ -580,7 +710,7 @@ public class FancyLauncherFrame extends JFrame {
                 menuItem = new JMenuItem(SharedLocale.tr("instance.openSettings"));
                 menuItem.addActionListener(e -> {
                     com.skcraft.launcher.dialog.InstanceSettingsDialog.open(this, selected);
-                    instancesModel.update(); // Refresh in case icon changed
+                    updateTable(); // Refresh in case icon changed
                 });
                 popup.add(menuItem);
 
@@ -591,7 +721,7 @@ public class FancyLauncherFrame extends JFrame {
                     menuItem.addActionListener(e -> {
                         selected.setUpdatePending(true);
                         launch();
-                        instancesModel.update();
+                        updateTable();
                     });
                     popup.add(menuItem);
                 }
@@ -609,7 +739,7 @@ public class FancyLauncherFrame extends JFrame {
         }
 
         menuItem = new JMenuItem(SharedLocale.tr("launcher.refreshList"));
-        menuItem.addActionListener(e -> loadInstances());
+        menuItem.addActionListener(e -> loadInstances(true, true));
         popup.add(menuItem);
 
         popup.show(component, x, y);
@@ -622,7 +752,7 @@ public class FancyLauncherFrame extends JFrame {
         }
 
         ObservableFuture<Instance> future = launcher.getInstanceTasks().delete(this, instance);
-        future.addListener(this::loadInstances, SwingExecutor.INSTANCE);
+        future.addListener(() -> loadInstances(true, false), SwingExecutor.INSTANCE);
     }
 
     private void confirmHardUpdate(Instance instance) {
@@ -631,10 +761,11 @@ public class FancyLauncherFrame extends JFrame {
             return;
         }
 
+        launchedLately = true;
         ObservableFuture<Instance> future = launcher.getInstanceTasks().hardUpdate(this, instance);
         future.addListener(() -> {
             launch();
-            instancesModel.update();
+            updateTable();
         }, SwingExecutor.INSTANCE);
     }
 
@@ -662,7 +793,7 @@ public class FancyLauncherFrame extends JFrame {
         public void instancesUpdated() {
             FancyLauncherFrame frame = frameRef.get();
             if (frame != null) {
-                frame.instancesModel.update();
+                frame.updateTable();
             }
         }
 

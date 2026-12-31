@@ -8,6 +8,7 @@ package com.skcraft.launcher.launch.runtime;
 
 import com.skcraft.launcher.model.minecraft.JavaVersion;
 import com.skcraft.launcher.util.Environment;
+import com.skcraft.launcher.util.Platform;
 import lombok.extern.java.Log;
 
 import java.io.File;
@@ -47,26 +48,116 @@ public final class JavaRuntimeFinder {
                 .forEach(entries::add);
 
         // Add extra runtimes
-        entries.addAll(runtimeFinder.getExtraRuntimes());
+        runtimeFinder.getExtraRuntimes().stream()
+                .filter(runtime -> hasJavaBinary(runtime.getDir()))
+                .forEach(entries::add);
 
         return entries.stream().sorted().collect(Collectors.toList());
     }
 
     /**
-     * Find the best runtime for a given Java version
-     * @param targetVersion Version to match
-     * @return Java runtime if available, empty Optional otherwise
+     * Choose the runtime that starts the game.
+     *
+     * @param targetVersion Version the game asks for, null if it does not say
+     * @param configured Fallback runtime from the launcher settings, may be null
+     * @return Java runtime, or empty Optional to start plain "java"
      */
-    public static Optional<JavaRuntime> findBestJavaRuntime(JavaVersion targetVersion) {
-        List<JavaRuntime> entries = getAvailableRuntimes();
+    public static Optional<JavaRuntime> findRuntimeForGame(JavaVersion targetVersion, JavaRuntime configured) {
+        int target = targetVersion != null ? targetVersion.getMajorVersion() : 0;
+        JavaRuntime usable = configured != null && hasJavaBinary(configured.getDir()) ? configured : null;
 
-        return entries.stream().sorted()
-                .filter(runtime -> runtime.getMajorVersion() == targetVersion.getMajorVersion())
-                .findFirst();
+        Optional<JavaRuntime> chosen = choose(Environment.getInstance(), getAvailableRuntimes(), getOwnRuntime(),
+                usable, target);
+
+        if (!chosen.isPresent()) {
+            log.warning("No Java runtime was chosen, the game starts with the \"java\" of this system.");
+        } else if (chosen.get().getMajorVersion() < target) {
+            log.warning("No Java runtime found with major version " + target + " or newer; falling back to "
+                    + chosen.get() + ". The game may fail to start.");
+        }
+
+        return chosen;
     }
 
-    public static Optional<JavaRuntime> findAnyJavaRuntime() {
-        return getAvailableRuntimes().stream().sorted().findFirst();
+    static Optional<JavaRuntime> choose(Environment env, List<JavaRuntime> found, JavaRuntime own,
+                                        JavaRuntime configured, int target) {
+        // Plain "java" on Windows is already the launcher's own Java, because Windows looks beside the running
+        // program first. Naming it there would only add the version question to a start that works without it.
+        Optional<JavaRuntime> lastResort = env.getPlatform() == Platform.WINDOWS
+                ? Optional.empty() : Optional.ofNullable(own);
+
+        if (target == 0) {
+            if (configured != null) {
+                return Optional.of(configured);
+            }
+            return found.isEmpty() ? lastResort : Optional.empty();
+        }
+
+        if (found.isEmpty()) {
+            boolean ownFits = own != null && own.getMajorVersion() == target;
+
+            if (configured != null && (configured.getMajorVersion() == target || !ownFits)) {
+                return Optional.of(configured);
+            }
+            return ownFits ? Optional.of(own) : lastResort;
+        }
+
+        List<JavaRuntime> candidates = new ArrayList<>(found);
+        if (own != null && !candidates.contains(own)) {
+            candidates.add(own);
+        }
+
+        boolean mac = env.getPlatform() == Platform.MAC_OS_X;
+        boolean appleChip = mac && isArm(env.getArch());
+        Comparator<JavaRuntime> order = Comparator.<JavaRuntime>naturalOrder()
+                .thenComparingInt(runtime -> mac && isArm(runtime.getArch()) != isArm(env.getArch()) ? 1 : 0);
+
+        // A newer Java is acceptable, an older one is not. Rank an exact match first, then the
+        // LOWEST runtime that is still new enough: taking the newest instead would silently move
+        // every pack onto whatever JVM happens to be newest on the player's machine.
+        Optional<JavaRuntime> best = candidates.stream()
+                .filter(runtime -> runtime.getMajorVersion() >= target)
+                .min(Comparator
+                        .comparingInt(JavaRuntime::getMajorVersion)
+                        .thenComparingInt(runtime -> appleChip && isIntel(runtime.getArch()) ? 1 : 0)
+                        // A 32-bit Java cannot give a pack the memory it needs
+                        .thenComparingInt(runtime -> runtime.is64Bit() ? 0 : 1)
+                        .thenComparingInt(runtime -> found.contains(runtime) ? 0 : 1)
+                        .thenComparing(order));
+
+        // Nothing new enough exists. Launching with a too-old runtime fails loudly, which is
+        // still better than launching nothing.
+        return best.isPresent() ? best : found.stream().min(order);
+    }
+
+    /**
+     * The Java this launcher runs on. It is kept out of the lists in the settings: on a Mac its folder can be
+     * a different one at every start, so its path must never end up in a settings file.
+     */
+    static JavaRuntime getOwnRuntime() {
+        String home = System.getProperty("java.home");
+        JavaRuntime runtime = home != null ? getRuntimeFromPath(new File(home)) : null;
+
+        if (runtime != null && runtime.getVersion() == null) {
+            runtime = new JavaRuntime(runtime.getDir(), System.getProperty("java.version"), runtime.is64Bit());
+        }
+        if (runtime != null) {
+            runtime.setArch(System.getProperty("os.arch"));
+        }
+
+        return runtime;
+    }
+
+    public static boolean hasJavaBinary(File home) {
+        return new File(home, "bin/java.exe").isFile() || new File(home, "bin/java").isFile();
+    }
+
+    private static boolean isArm(String arch) {
+        return arch != null && arch.matches("aarch64|arm64");
+    }
+
+    private static boolean isIntel(String arch) {
+        return arch != null && arch.matches("x64|x86_64|amd64|i386|x86");
     }
 
     public static JavaRuntime getRuntimeFromPath(String path) {
@@ -96,8 +187,8 @@ public final class JavaRuntimeFinder {
             binFolder = new File(target, "jre/bin");
         }
 
-        if (!binFolder.isDirectory()) {
-            // No bin folder, this isn't a usable install
+        if (!hasJavaBinary(binFolder.getParentFile())) {
+            // Nothing to start in there, this isn't a usable install
             return null;
         }
 
@@ -107,7 +198,9 @@ public final class JavaRuntimeFinder {
             return new JavaRuntime(binFolder.getParentFile(), null, true);
         }
 
-        return new JavaRuntime(binFolder.getParentFile(), release.getVersion(), release.isArch64Bit());
+        JavaRuntime runtime = new JavaRuntime(binFolder.getParentFile(), release.getVersion(), release.isArch64Bit());
+        runtime.setArch(release.getArch());
+        return runtime;
     }
 
     private static PlatformRuntimeFinder getRuntimeFinder(Environment env) {

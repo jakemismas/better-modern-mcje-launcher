@@ -13,13 +13,13 @@ import com.skcraft.concurrency.ProgressObservable;
 import com.skcraft.launcher.Instance;
 import com.skcraft.launcher.Launcher;
 import com.skcraft.launcher.LauncherException;
+import com.skcraft.launcher.install.FileWrite;
 import com.skcraft.launcher.install.Installer;
 import com.skcraft.launcher.model.minecraft.ReleaseList;
 import com.skcraft.launcher.model.minecraft.Version;
 import com.skcraft.launcher.model.minecraft.VersionManifest;
 import com.skcraft.launcher.model.modpack.Manifest;
 import com.skcraft.launcher.persistence.Persistence;
-import com.skcraft.launcher.util.HttpRequest;
 import com.skcraft.launcher.util.SharedLocale;
 import lombok.Getter;
 import lombok.NonNull;
@@ -32,6 +32,7 @@ import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.logging.Level;
 
@@ -94,7 +95,31 @@ public class Updater extends BaseUpdater implements Callable<Instance>, Progress
 
         if (updateDesired) {
             log.info("Updating " + instance.getTitle() + "...");
-            update(instance);
+            boolean repair = isRepair(instance);
+            try {
+                update(instance);
+            } catch (Exception e) {
+                if (!online && instance.isInstalled() && !installer.isChanged()
+                        && !(e instanceof InterruptedException) && !(e instanceof CancellationException)) {
+                    // Without internet the installed version is better than none, the update waits for the next start
+                    log.log(Level.WARNING, "Playing the installed version of " + instance.getTitle(), e);
+                    return instance;
+                }
+
+                if (repair && instance.isInstalled() && !installer.isChanged()) {
+                    // The pack is as good as before, so do not force the player to repeat this
+                    log.info("The forced update of " + instance.getTitle() + " has failed before it changed anything");
+                    instance.setUpdatePending(false);
+                    Persistence.commitAndForget(instance);
+
+                    if (e instanceof LauncherException) {
+                        String message = e.getLocalizedMessage() + "\n" + SharedLocale.tr("updater.nothingChanged");
+                        throw e.getCause() != null ? new LauncherException(e.getCause(), message)
+                                : new LauncherException(e.getMessage(), message);
+                    }
+                }
+                throw e;
+            }
         } else {
             log.info("No update found for " + instance.getTitle());
         }
@@ -111,7 +136,7 @@ public class Updater extends BaseUpdater implements Callable<Instance>, Progress
      * If we find a manifest without that jar list, fetch the newer copy from launchermeta and use the list from that.
      * We can't just replace the manifest outright because library versions might differ and that screws up Runner.
      */
-    private VersionManifest readVersionManifest(Manifest manifest) throws IOException, InterruptedException {
+    private VersionManifest readVersionManifest(Manifest manifest) throws LauncherException, InterruptedException {
         VersionManifest version = manifest.getVersionManifest();
         URL url = url(launcher.getProperties().getProperty("versionManifestUrl"));
 
@@ -127,23 +152,26 @@ public class Updater extends BaseUpdater implements Callable<Instance>, Progress
             version.setAssetIndex(otherManifest.getAssetIndex());
         }
 
-        mapper.writeValue(instance.getVersionPath(), version);
         return version;
     }
 
-    private static VersionManifest fetchVersionManifest(URL url, Manifest manifest) throws IOException, InterruptedException {
-        ReleaseList releases = HttpRequest.get(url)
-                .execute()
-                .expectResponseCode(200)
-                .returnContent()
-                .asJson(ReleaseList.class);
+    private VersionManifest fetchVersionManifest(URL url, Manifest manifest) throws LauncherException, InterruptedException {
+        try {
+            ReleaseList releases = JsonFetcher.fetch(url, ReleaseList.class).getValue();
+            Version relVersion = releases.find(manifest.getGameVersion());
+            return JsonFetcher.fetch(url(relVersion.getUrl()), VersionManifest.class).getValue();
+        } catch (LauncherException e) {
+            // Mojang never changes a released version, so the copy of the last update is as good
+            VersionManifest existing = instance.getVersionPath().isFile()
+                    ? Persistence.read(instance.getVersionPath(), VersionManifest.class, true) : null;
+            if (existing == null || existing.getAssetIndex() == null || existing.getDownloads().isEmpty()
+                    || !manifest.getGameVersion().equals(existing.getId())) {
+                throw e;
+            }
 
-        Version relVersion = releases.find(manifest.getGameVersion());
-        return HttpRequest.get(url(relVersion.getUrl()))
-                .execute()
-                .expectResponseCode(200)
-                .returnContent()
-                .asJson(VersionManifest.class);
+            log.log(Level.WARNING, "Using the version manifest on the disk, Mojang's can't be loaded", e);
+            return existing;
+        }
     }
 
     /**
@@ -163,9 +191,6 @@ public class Updater extends BaseUpdater implements Callable<Instance>, Progress
         log.info("Reading package manifest...");
         progress = new DefaultProgress(-1, SharedLocale.tr("instanceUpdater.readingManifest"));
         Manifest manifest = installPackage(installer, instance);
-
-        // Update instance from manifest
-        manifest.update(instance);
 
         // Read version manifest
         log.info("Reading version manifest...");
@@ -208,11 +233,17 @@ public class Updater extends BaseUpdater implements Callable<Instance>, Progress
 
         installer.executeLate(launcher);
 
+        // From here on the installed version changes, before this point it can still be started
+        beginInstall();
+        installer.executeLast(launcher);
+
         log.info("Completing...");
+        new FileWrite(mapper.writeValueAsBytes(version), instance.getVersionPath()).execute(launcher);
         complete();
 
         // Update the instance's information
         log.info("Writing instance information...");
+        manifest.update(instance);
         instance.setVersion(manifest.getVersion());
         instance.setUpdatePending(false);
         instance.setInstalled(true);

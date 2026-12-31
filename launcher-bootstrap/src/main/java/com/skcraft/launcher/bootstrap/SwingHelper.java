@@ -107,13 +107,20 @@ public final class SwingHelper {
             // To force the label to wrap, convert the message to broken HTML
             String htmlMessage = "<html><div style=\"width: 250px\">" + htmlEscape(message);
 
-            JPanel panel = new JPanel(new BorderLayout(0, detailsText != null ? 20 : 0));
+            JPanel panel = new JPanel(new BorderLayout(0, 20));
 
             // Add the main message
             panel.add(new JLabel(htmlMessage), BorderLayout.NORTH);
 
-            // Add the extra details
+            // The technical text only appears when somebody asks for it
             if (detailsText != null) {
+                Object[] buttons = { tr("errorDialog.ok"), tr("errorDialog.details") };
+                int pressed = JOptionPane.showOptionDialog(parentComponent, panel, title,
+                        JOptionPane.DEFAULT_OPTION, messageType, null, buttons, buttons[0]);
+                if (pressed != 1) {
+                    return;
+                }
+
                 JTextArea textArea = new JTextArea(tr("errorDialog.reportError") + "\n\n" + detailsText);
                 JLabel tempLabel = new JLabel();
                 textArea.setFont(tempLabel.getFont());

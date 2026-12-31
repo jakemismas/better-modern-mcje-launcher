@@ -166,3 +166,5 @@ $RECYCLE.BIN/
 # Claude Code local config
 .claude/
 nul
+# Crash upload credentials (baked at build time, never committed)
+/crash-upload.properties

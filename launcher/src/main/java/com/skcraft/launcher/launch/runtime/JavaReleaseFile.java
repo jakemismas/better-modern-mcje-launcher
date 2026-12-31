@@ -25,7 +25,7 @@ public class JavaReleaseFile {
 	}
 
 	public boolean isArch64Bit() {
-		return getArch() == null || getArch().matches("x64|x86_64|amd64|aarch64");
+		return getArch() == null || getArch().matches("x64|x86_64|amd64|aarch64|arm64");
 	}
 
 	public static JavaReleaseFile parseFromRelease(File javaPath) {

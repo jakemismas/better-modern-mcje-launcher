@@ -1,39 +1,45 @@
 package com.skcraft.launcher.auth.microsoft;
 
 import com.skcraft.launcher.auth.AuthenticationException;
-import com.skcraft.launcher.swing.SwingHelper;
 import com.skcraft.launcher.util.HttpRequest;
+import com.skcraft.launcher.util.SharedLocale;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 
-import java.awt.*;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 
 /**
  * Handles the Microsoft leg of OAuth authorization.
  */
 @RequiredArgsConstructor
 public class MicrosoftWebAuthorizer {
+	private static final int TIME_LIMIT_MINUTES = 10;
+
 	private final String clientId;
 	@Getter private String redirectUri;
 
-	public OauthResult authorize() throws IOException, AuthenticationException, InterruptedException {
-		if (Desktop.isDesktopSupported()) {
-			// Interactive auth
-			return authorizeInteractive();
-		} else {
-			// TODO Device code auth
-			return null;
-		}
-	}
-
-	private OauthResult authorizeInteractive() throws IOException, AuthenticationException, InterruptedException {
+	/**
+	 * Let the player log in with a browser and wait for the answer.
+	 *
+	 * @param openPage opens the given login page
+	 * @return the answer of Microsoft
+	 */
+	public OauthResult authorize(Consumer<URI> openPage) throws IOException, AuthenticationException, InterruptedException {
 		OauthHttpHandler httpHandler = new OauthHttpHandler();
-		SwingHelper.openURL(generateInteractiveUrl(httpHandler.getPort()));
 
-		return httpHandler.await();
+		try {
+			openPage.accept(generateInteractiveUrl(httpHandler.getPort()));
+			return httpHandler.await(TIME_LIMIT_MINUTES, TimeUnit.MINUTES);
+		} catch (TimeoutException e) {
+			throw new AuthenticationException(e, SharedLocale.tr("login.microsoft.tookTooLong"));
+		} finally {
+			httpHandler.close();
+		}
 	}
 
 	private URI generateInteractiveUrl(int port) throws AuthenticationException {

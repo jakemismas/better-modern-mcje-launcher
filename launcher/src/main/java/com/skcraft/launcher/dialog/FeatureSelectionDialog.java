@@ -9,6 +9,7 @@ package com.skcraft.launcher.dialog;
 import com.skcraft.launcher.model.modpack.Feature;
 import com.skcraft.launcher.swing.*;
 import com.skcraft.launcher.util.SharedLocale;
+import lombok.Getter;
 import lombok.NonNull;
 
 import javax.swing.*;
@@ -33,6 +34,8 @@ public class FeatureSelectionDialog extends JDialog {
     private final LinedBoxPanel buttonsPanel = new LinedBoxPanel(true);
     private final JButton installButton = new JButton(SharedLocale.tr("features.install"));
     private final Object receiver;
+    @Getter
+    private boolean confirmed = false;
 
     public FeatureSelectionDialog(Window owner, @NonNull List<Feature> features, Object receiver) {
         super(owner, ModalityType.DOCUMENT_MODAL);
@@ -88,6 +91,7 @@ public class FeatureSelectionDialog extends JDialog {
         installButton.addActionListener(new ActionListener() {
             @Override
             public void actionPerformed(ActionEvent e) {
+                confirmed = true;
                 synchronized (receiver) {
                     receiver.notifyAll();
                 }

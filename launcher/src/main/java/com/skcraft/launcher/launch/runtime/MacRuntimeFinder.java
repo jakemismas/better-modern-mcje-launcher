@@ -61,11 +61,14 @@ public class MacRuntimeFinder implements PlatformRuntimeFinder {
 			NSObject[] arr = root.getArray();
 			for (NSObject obj : arr) {
 				NSDictionary dict = (NSDictionary) obj;
-				entries.add(new JavaRuntime(
+				String arch = dict.objectForKey("JVMArch").toString();
+				JavaRuntime runtime = new JavaRuntime(
 						new File(dict.objectForKey("JVMHomePath").toString()).getAbsoluteFile(),
 						dict.objectForKey("JVMVersion").toString(),
-						isArch64Bit(dict.objectForKey("JVMArch").toString())
-				));
+						isArch64Bit(arch)
+				);
+				runtime.setArch(arch);
+				entries.add(runtime);
 			}
 		} catch (Throwable err) {
 			log.log(Level.WARNING, "Failed to parse java_home command", err);
@@ -75,6 +78,6 @@ public class MacRuntimeFinder implements PlatformRuntimeFinder {
 	}
 
 	private static boolean isArch64Bit(String string) {
-		return string == null || string.matches("x64|x86_64|amd64|aarch64");
+		return string == null || string.matches("x64|x86_64|amd64|aarch64|arm64");
 	}
 }

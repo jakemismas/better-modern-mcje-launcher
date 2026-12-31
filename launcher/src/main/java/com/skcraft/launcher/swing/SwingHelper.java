@@ -11,7 +11,6 @@ import com.google.common.collect.Lists;
 import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
-import com.skcraft.launcher.LauncherException;
 import com.skcraft.launcher.util.Environment;
 import com.skcraft.launcher.util.Platform;
 import com.skcraft.launcher.util.SharedLocale;
@@ -65,9 +64,9 @@ public final class SwingHelper {
     }
 
     public static String htmlEscape(String str) {
-        return str.replace(">", "&gt;")
-                .replace("<", "&lt;")
-                .replace("&", "&amp;");
+        return str.replace("&", "&amp;")
+                .replace(">", "&gt;")
+                .replace("<", "&lt;");
     }
 
     public static String htmlWrap(String message) {
@@ -139,7 +138,7 @@ public final class SwingHelper {
      * @param title the title string for the dialog
      * @see #showMessageDialog(java.awt.Component, String, String, String, int) for details
      */
-    public static void showErrorDialog(Component parentComponent, @NonNull String message,
+    public static void showErrorDialog(Component parentComponent, String message,
                                        @NonNull String title) {
         showErrorDialog(parentComponent, message, title, null);
     }
@@ -155,21 +154,61 @@ public final class SwingHelper {
      * @param throwable the exception, or null if there is no exception to show
      * @see #showMessageDialog(java.awt.Component, String, String, String, int) for details
      */
-    public static void showErrorDialog(Component parentComponent, @NonNull String message,
+    public static void showErrorDialog(Component parentComponent, String message,
                                        @NonNull String title, Throwable throwable) {
-        String detailsText = null;
-
-        // Get a string version of the exception and use that for
-        // the extra details text
-        if (throwable != null) {
-            StringWriter sw = new StringWriter();
-            throwable.printStackTrace(new PrintWriter(sw));
-            detailsText = sw.toString();
+        // A window without a text helps nobody
+        if (ErrorMessages.isBlank(message)) {
+            message = throwable != null ? ErrorMessages.describe(throwable) : tr("errors.genericError");
         }
 
         showMessageDialog(parentComponent,
                 message, title,
-                detailsText, JOptionPane.ERROR_MESSAGE);
+                getDetailsText(throwable), JOptionPane.ERROR_MESSAGE);
+    }
+
+    /**
+     * Show the error dialog with a sentence that fits the given error. The error
+     * itself can be read after pressing a button.
+     *
+     * @param parentComponent the frame from which the dialog is displayed, otherwise
+     *                        null to use the default frame
+     * @param throwable the error
+     */
+    public static void showErrorDialog(Component parentComponent, @NonNull Throwable throwable) {
+        showErrorDialog(parentComponent, ErrorMessages.describe(throwable), tr("errorTitle"),
+                ErrorMessages.hasDetails(throwable) ? throwable : null);
+    }
+
+    /**
+     * Show the error dialog and offer the player another way to go on.
+     *
+     * @param parentComponent the frame from which the dialog is displayed
+     * @param message the message to display
+     * @param throwable the error
+     * @param option the text of the button for the other way
+     * @return true if the player has chosen the other way
+     */
+    public static boolean showErrorDialogWithOption(Component parentComponent, @NonNull String message,
+                                                    @NonNull Throwable throwable, @NonNull String option) {
+        Object[] options = {option, tr("button.cancel")};
+        return JOptionPane.showOptionDialog(parentComponent,
+                createMessagePanel(message, getDetailsText(throwable)), tr("errorTitle"),
+                JOptionPane.DEFAULT_OPTION, JOptionPane.ERROR_MESSAGE, null, options, options[1]) == 0;
+    }
+
+    private static String getDetailsText(Throwable throwable) {
+        if (throwable == null) {
+            return null;
+        }
+
+        StringWriter sw = new StringWriter();
+        if (throwable.getMessage() != null && !throwable.getMessage().equals(throwable.getLocalizedMessage())) {
+            // The stack trace only repeats the sentence for the player
+            sw.append(throwable.getMessage()).append("\n\n");
+        }
+        throwable.printStackTrace(new PrintWriter(sw));
+        // The answer of a server that could not be read can contain login keys
+        return sw.toString().replaceAll("(?s)\\[Source: \\(String\\).*?; line: ", "[Source: ...; line: ");
     }
 
     /**
@@ -194,30 +233,8 @@ public final class SwingHelper {
                                          final int messageType) {
 
         if (SwingUtilities.isEventDispatchThread()) {
-            String htmlMessage = htmlWrap(message);
-
-            JPanel panel = new JPanel(new BorderLayout(0, detailsText != null ? 20 : 0));
-
-            // Add the main message
-            panel.add(new JLabel(htmlMessage), BorderLayout.NORTH);
-
-            // Add the extra details
-            if (detailsText != null) {
-                JTextArea textArea = new JTextArea(SharedLocale.tr("errors.reportErrorPreface") + detailsText);
-                JLabel tempLabel = new JLabel();
-                textArea.setFont(tempLabel.getFont());
-                textArea.setBackground(tempLabel.getBackground());
-                textArea.setTabSize(2);
-                textArea.setEditable(false);
-                textArea.setComponentPopupMenu(TextFieldPopupMenu.INSTANCE);
-
-                JScrollPane scrollPane = new JScrollPane(textArea);
-                scrollPane.setPreferredSize(new Dimension(350, 120));
-                panel.add(scrollPane, BorderLayout.CENTER);
-            }
-
             JOptionPane.showMessageDialog(
-                    parentComponent, panel, title, messageType);
+                    parentComponent, createMessagePanel(message, detailsText), title, messageType);
         } else {
             // Call method again from the Event Dispatch Thread
             try {
@@ -235,6 +252,73 @@ public final class SwingHelper {
                 throw new RuntimeException(e);
             }
         }
+    }
+
+    /**
+     * Create the content of a message dialog. The details stay hidden until the player
+     * asks for them. If the last line of the message is a web address, it becomes a link.
+     */
+    private static JPanel createMessagePanel(String message, String detailsText) {
+        final JPanel panel = new JPanel(new BorderLayout(0, 10));
+        JPanel textPanel = new JPanel(new BorderLayout(0, 10));
+
+        int lastLine = message.lastIndexOf('\n') + 1;
+        if (lastLine > 0 && message.startsWith("https://", lastLine)) {
+            String url = message.substring(lastLine).trim();
+            JButton linkButton = new JButton(url);
+            linkButton.addActionListener(ActionListeners.openURL(panel, url));
+            textPanel.add(new JLabel(htmlWrap(message.substring(0, lastLine).trim())), BorderLayout.NORTH);
+            textPanel.add(alignLeft(linkButton), BorderLayout.CENTER);
+        } else {
+            textPanel.add(new JLabel(htmlWrap(message)), BorderLayout.NORTH);
+        }
+        panel.add(textPanel, BorderLayout.NORTH);
+
+        if (detailsText != null) {
+            // If the launcher fails very early, the texts are not loaded yet
+            boolean hasTexts = SharedLocale.getBundle() != null;
+            final String text = (hasTexts ? tr("errors.reportErrorPreface") : "") + detailsText;
+            JTextArea textArea = new JTextArea(text);
+            JLabel tempLabel = new JLabel();
+            textArea.setFont(tempLabel.getFont());
+            textArea.setBackground(tempLabel.getBackground());
+            textArea.setTabSize(2);
+            textArea.setEditable(false);
+            textArea.setCaretPosition(0);
+            textArea.setComponentPopupMenu(TextFieldPopupMenu.INSTANCE);
+
+            final JScrollPane scrollPane = new JScrollPane(textArea);
+            scrollPane.setPreferredSize(new Dimension(350, 120));
+            scrollPane.setVisible(false);
+
+            final JButton copyButton = new JButton(hasTexts ? tr("errors.copyDetails") : "Copy");
+            copyButton.setVisible(false);
+            copyButton.addActionListener(e -> setClipboard(text));
+
+            final JButton detailsButton = new JButton(hasTexts ? tr("errors.details") : "Details");
+            detailsButton.addActionListener(e -> {
+                boolean show = !scrollPane.isVisible();
+                scrollPane.setVisible(show);
+                copyButton.setVisible(show);
+                Window window = SwingUtilities.getWindowAncestor(panel);
+                if (window != null) {
+                    window.pack();
+                }
+            });
+
+            panel.add(alignLeft(detailsButton, copyButton), BorderLayout.CENTER);
+            panel.add(scrollPane, BorderLayout.SOUTH);
+        }
+
+        return panel;
+    }
+
+    private static JPanel alignLeft(Component... components) {
+        JPanel row = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 0));
+        for (Component component : components) {
+            row.add(component);
+        }
+        return row;
     }
 
     /**
@@ -405,18 +489,8 @@ public final class SwingHelper {
                     return;
                 }
 
-                String message;
-                if (t instanceof LauncherException) {
-                    message = t.getLocalizedMessage();
-                    t = t.getCause();
-                } else {
-                    message = t.getLocalizedMessage();
-                    if (message == null) {
-                        message = SharedLocale.tr("errors.genericError");
-                    }
-                }
                 log.log(Level.WARNING, "Task failed", t);
-                SwingHelper.showErrorDialog(owner, message, SharedLocale.tr("errorTitle"), t);
+                SwingHelper.showErrorDialog(owner, t);
             }
         }, SwingExecutor.INSTANCE);
     }

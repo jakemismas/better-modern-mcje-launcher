@@ -6,6 +6,8 @@
 
 package com.skcraft.launcher.persistence;
 
+import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.PrettyPrinter;
 import com.fasterxml.jackson.core.util.DefaultIndenter;
 import com.fasterxml.jackson.core.util.DefaultPrettyPrinter;
@@ -20,7 +22,6 @@ import lombok.extern.java.Log;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
-import java.io.OutputStream;
 import java.util.WeakHashMap;
 import java.util.logging.Level;
 
@@ -37,8 +38,11 @@ import java.util.logging.Level;
 @Log
 public final class Persistence {
 
-    private static final ObjectMapper mapper = new ObjectMapper();
+    // Without the source, because the text of an error must not show what a damaged accounts file holds
+    private static final ObjectMapper mapper = new ObjectMapper(
+            new JsonFactory().disable(JsonParser.Feature.INCLUDE_SOURCE_IN_LOCATION));
     private static final WeakHashMap<Object, ByteSink> bound = new WeakHashMap<Object, ByteSink>();
+    private static final WeakHashMap<Object, ByteSource> sources = new WeakHashMap<Object, ByteSource>();
     public static final DefaultPrettyPrinter L2F_LIST_PRETTY_PRINTER;
 
     static {
@@ -69,20 +73,41 @@ public final class Persistence {
      */
     public static void commit(@NonNull Object object) throws IOException {
         ByteSink sink;
+        ByteSource source;
         synchronized (bound) {
             sink = bound.get(object);
             if (sink == null) {
-                throw new IOException("Cannot persist unbound object: " + object);
+                throw new IOException("Cannot persist unbound object of " + object.getClass());
             }
+            // From here on the file is older than the object, until it has been saved
+            source = sources.remove(object);
         }
 
-        Closer closer = Closer.create();
-        try {
-            OutputStream os = closer.register(sink.openBufferedStream());
-            mapper.writeValue(os, object);
-        } finally {
-            closer.close();
+        sink.write(mapper.writeValueAsBytes(object));
+
+        if (source != null) {
+            synchronized (bound) {
+                sources.put(object, source);
+            }
         }
+    }
+
+    /**
+     * Read the file of a bound object once more, because a second launcher may have
+     * changed it. The object itself stays as it is.
+     *
+     * @param object the object
+     * @param <V> the type of class
+     * @return the contents of the file, or null if it cannot be read or if the last
+     *         changes of the object have not been saved
+     */
+    @SuppressWarnings("unchecked")
+    public static <V> V readAgain(@NonNull V object) {
+        ByteSource source;
+        synchronized (bound) {
+            source = sources.get(object);
+        }
+        return source != null ? read(source, (Class<V>) object.getClass(), true) : null;
     }
 
     /**
@@ -94,7 +119,8 @@ public final class Persistence {
         try {
             commit(object);
         } catch (IOException e) {
-            log.log(Level.WARNING, "Failed to save " + object.getClass() + ": " + object.toString(), e);
+            // Not the object itself, it can contain login keys
+            log.log(Level.WARNING, "Failed to save " + object.getClass(), e);
         }
     }
 
@@ -178,16 +204,32 @@ public final class Persistence {
      */
     public static <V> V load(File file, Class<V> cls, boolean returnNull) {
         ByteSource source = Files.asByteSource(file);
-        ByteSink sink = new MkdirByteSink(Files.asByteSink(file), file.getParentFile());
+        ByteSource backup = Files.asByteSource(SafeFileSink.getBackup(file));
+        ByteSink sink = new SafeFileSink(file, true);
 
         Scrambled scrambled = cls.getAnnotation(Scrambled.class);
         if (cls.getAnnotation(Scrambled.class) != null) {
             source = new ScramblingSourceFilter(source, scrambled.value());
+            backup = new ScramblingSourceFilter(backup, scrambled.value());
             sink = new ScramblingSinkFilter(sink, scrambled.value());
         }
 
-        V object = read(source, cls, returnNull);
+        V object = read(source, cls, true);
+        // A missing file is not damaged, somebody wants to start over
+        if (object == null && file.exists()) {
+            object = read(backup, cls, true);
+            if (object != null) {
+                log.warning(file + " is damaged, using the copy of the last save");
+            }
+        }
+        if (object == null) {
+            object = read(source, cls, returnNull);
+        }
+
         Persistence.bind(object, sink);
+        synchronized (bound) {
+            sources.put(object, source);
+        }
         return object;
     }
 
@@ -226,12 +268,13 @@ public final class Persistence {
      * @throws java.io.IOException on I/O error
      */
     public static void write(File file, Object object, PrettyPrinter prettyPrinter) throws IOException {
-        file.getParentFile().mkdirs();
+        byte[] data;
         if (prettyPrinter != null) {
-            mapper.writer(prettyPrinter).writeValue(file, object);
+            data = mapper.writer(prettyPrinter).writeValueAsBytes(object);
         } else {
-            mapper.writeValue(file, object);
+            data = mapper.writeValueAsBytes(object);
         }
+        new SafeFileSink(file, false).write(data);
     }
 
     /**

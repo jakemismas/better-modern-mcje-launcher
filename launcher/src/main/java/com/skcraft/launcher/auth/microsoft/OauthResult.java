@@ -18,7 +18,15 @@ public interface OauthResult {
 
 	@RequiredArgsConstructor
 	class Error implements OauthResult {
+		@Getter private final String errorCode;
 		@Getter private final String errorMessage;
+
+		/**
+		 * @return true if the player has refused or cancelled the login
+		 */
+		public boolean isCancelled() {
+			return "access_denied".equals(errorCode);
+		}
 
 		@Override
 		public boolean isError() {
